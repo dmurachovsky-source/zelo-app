@@ -54,9 +54,11 @@ export function upcomingSlots(priority, now, hoursAhead) {
   return out.sort((a, b) => a - b);
 }
 
-// Notificação do sistema (aparece mesmo com a tela bloqueada, se o app estiver ativo),
-// com os botões "Concluir" e "Fechar".
-export async function showNativeAlert({ title, body, tag, data }) {
+// Notificação do sistema (aparece mesmo com a tela bloqueada, se o app estiver ativo).
+// Padrão: botões "Feito" e "Fazer mais tarde". "Fazer mais tarde" só fecha o aviso —
+// ele volta sozinho no próximo horário do ciclo (alta: de hora em hora; média: a cada 4h; baixa: 1x por dia).
+// Avisos só informativos (remédio "coma algo antes", frio) mandam actions = [{ action: "close", title: "Entendi" }].
+export async function showNativeAlert({ title, body, tag, data, actions }) {
   if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
   const options = {
     body,
@@ -67,9 +69,9 @@ export async function showNativeAlert({ title, body, tag, data }) {
     icon: "/icon-192.png",
     badge: "/icon-192.png",
     data,
-    actions: [
-      { action: "done", title: "✓ Concluir" },
-      { action: "close", title: "Fechar" },
+    actions: actions || [
+      { action: "done", title: "✓ Feito" },
+      { action: "close", title: "Fazer mais tarde" },
     ],
   };
   try {

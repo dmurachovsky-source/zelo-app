@@ -1,19 +1,20 @@
 // Carregado pelo service worker do app (via importScripts).
-// Trata os botões "Concluir" e "Fechar" das notificações do Zelo.
+// Trata os botões das notificações do Zelo: "Feito" (action "done") e
+// "Fazer mais tarde" / "Entendi" (action "close", só fecha o aviso).
 
 self.addEventListener("notificationclick", (event) => {
   const n = event.notification;
   const data = n.data || {};
   n.close();
 
-  // Botão "Fechar": só some com a notificação.
+  // "Fazer mais tarde" / "Entendi": só some com a notificação.
   if (event.action === "close") return;
 
   event.waitUntil(
     (async () => {
       const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
 
-      // Botão "Concluir"
+      // Botão "Feito"
       if (event.action === "done" && data.kind && data.id) {
         if (all.length > 0) {
           // O app já está aberto (mesmo em segundo plano): ele marca como concluído sozinho.

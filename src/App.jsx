@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import {
   Sun, Moon, CloudSun, CheckCircle2, Circle, Plus, Trash2, Wallet,
   Target, ListChecks, Bell, TrendingUp, TrendingDown, X, PiggyBank,
-  Flame, Sparkles, Heart, Camera, Loader2, AlertTriangle, ShieldCheck, Clock, BellRing,
+  Flame, Sparkles, Heart, Loader2, Clock, BellRing,
   Mic, NotebookPen, History, CalendarClock, Send, Lightbulb, PenTool, RefreshCw
 } from "lucide-react";
 import {
@@ -10,9 +10,9 @@ import {
 } from "recharts";
 import {
   isGoogleConnected, wasGoogleConnected, connectGoogle, disconnectGoogle, subscribeGoogle,
-  getClientId, hasLocalClientId, setClientId, gcalAccount, gcalListEvents, gcalInsert, gcalDelete,
+  getClientId, hasLocalClientId, setClientId, gcalAccount, gcalInsert, gcalDelete,
 } from "./gcal.js";
-import { CADENCE_TEXT, latestSlot, upcomingSlots, showNativeAlert } from "./alerts.js";
+import { CADENCE_TEXT, latestSlot, showNativeAlert } from "./alerts.js";
 
 const COLORS = {
   bg: "#EDE6DA",
@@ -123,6 +123,8 @@ function IconBtn({ onClick, children, title, danger }) {
   );
 }
 
+const DEFAULT_WEATHER = { city: null, lat: null, lon: null, threshold: 15, cache: null, lastColdAlert: null };
+
 const DEFAULT_BUDGET = { monthlyLimit: null, entries: [], categories: ["Comida", "Festa", "Drogas", "Mimos"] };
 
 const buildContext = (d) => {
@@ -147,7 +149,7 @@ const dateRangeISO = (startOffset, endOffset) => {
 };
 const WEEKDAY_LABELS = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
 
-const buildCalendarItems = (d, { routines = true, tasks = true, goals = true, external = true } = {}) => {
+const buildCalendarItems = (d, { routines = true, tasks = true, goals = true } = {}) => {
   const items = [];
   if (routines) {
     dateRangeISO(-45, 45).forEach((iso) => {
@@ -169,11 +171,6 @@ const buildCalendarItems = (d, { routines = true, tasks = true, goals = true, ex
   if (goals) {
     (d.goals || []).forEach((g) => {
       if (g.deadline) items.push({ date: g.deadline, label: g.text, color: COLORS.butter, type: "Meta" });
-    });
-  }
-  if (external) {
-    (d.externalEvents || []).forEach((e) => {
-      if (e.date) items.push({ date: e.date, label: e.time ? `${e.time} · ${e.title}` : e.title, color: "#8FA3B0", type: "Agenda" });
     });
   }
   return items;
@@ -327,12 +324,12 @@ export default function App() {
   const loaded = useRef(false);
   const [alertQueue, setAlertQueue] = useState([]);
   const [gConnected, setGConnected] = useState(isGoogleConnected());
-  const [relayKick, setRelayKick] = useState(0);
-  const relayBusy = useRef(false);
-  const relayAgain = useRef(false);
   const doneParamHandled = useRef(false);
+  const [weatherBusy, setWeatherBusy] = useState(false);
+  const [weatherError, setWeatherError] = useState("");
+  const weatherBusyRef = useRef(false);
 
-  // Conclui uma tarefa/rotina vinda de um alerta (botão "Concluir" / "Feito")
+  // Conclui uma tarefa/rotina/dose de remédio vinda de um alerta (botão "Feito" / "Tomei")
   const completeItem = (kind, id) => {
     setData((prev) => {
       if (!prev) return prev;
@@ -340,7 +337,16 @@ export default function App() {
       if (kind === "task") {
         const t = c.tasks.find((x) => x.id === id);
         if (t) { t.done = true; t.lastAlertSlot = Date.now(); }
-      } else {
+      } else if (kind === "med") {
+        const [medId, time] = id.split("|");
+        const m = (c.meds || []).find((x) => x.id === medId);
+        if (m && time) {
+          const iso = todayISO();
+          if (!m.taken) m.taken = {};
+          const list = m.taken[iso] || [];
+          if (!list.includes(time)) m.taken[iso] = [...list, time];
+        }
+      } else if (kind === "routine") {
         const r = c.routines.find((x) => x.id === id);
         const iso = todayISO();
         if (r && !r.completedDates.includes(iso)) r.completedDates.push(iso);
@@ -355,15 +361,18 @@ export default function App() {
     (async () => {
       try {
         const res = await window.storage.get("zelo-data");
-        const defaults = { routines: [], tasks: [], budget: DEFAULT_BUDGET, goals: [], userName: "", allergies: [], notes: [], externalEvents: [], externalEventsSyncedAt: null };
+        const defaults = { routines: [], tasks: [], budget: DEFAULT_BUDGET, goals: [], userName: "", allergies: [], notes: [], meds: [], weather: DEFAULT_WEATHER };
         if (res && res.value) {
           const parsed = JSON.parse(res.value);
-          setData({ ...defaults, ...parsed, budget: { ...DEFAULT_BUDGET, ...(parsed.budget || {}) } });
+          // Reuniões/eventos do Google Agenda não são mais trazidos pro Zelo
+          delete parsed.externalEvents;
+          delete parsed.externalEventsSyncedAt;
+          setData({ ...defaults, ...parsed, budget: { ...DEFAULT_BUDGET, ...(parsed.budget || {}) }, weather: { ...DEFAULT_WEATHER, ...(parsed.weather || {}) } });
         } else {
           setData(defaults);
         }
       } catch (e) {
-        setData({ routines: [], tasks: [], budget: DEFAULT_BUDGET, goals: [], userName: "", allergies: [], notes: [], externalEvents: [], externalEventsSyncedAt: null });
+        setData({ routines: [], tasks: [], budget: DEFAULT_BUDGET, goals: [], userName: "", allergies: [], notes: [], meds: [], weather: DEFAULT_WEATHER });
       } finally {
         setLoading(false);
         loaded.current = true;
@@ -381,6 +390,33 @@ export default function App() {
       }
     })();
   }, [data]);
+
+  // Clima: busca a previsão (Open-Meteo, gratuito) e guarda; atualiza a cada 3h com o app aberto
+  const refreshWeather = async (w) => {
+    if (!w || w.lat == null || weatherBusyRef.current) return;
+    weatherBusyRef.current = true;
+    setWeatherBusy(true);
+    setWeatherError("");
+    try {
+      const cache = await fetchWeather(w.lat, w.lon);
+      setData((prev) => {
+        const c = structuredClone(prev);
+        c.weather = { ...DEFAULT_WEATHER, ...(c.weather || {}), cache };
+        return c;
+      });
+    } catch (e) {
+      setWeatherError("Não consegui atualizar o clima agora. Confira a internet.");
+    } finally {
+      weatherBusyRef.current = false;
+      setWeatherBusy(false);
+    }
+  };
+  useEffect(() => {
+    if (!data || !data.weather || data.weather.lat == null) return;
+    const c = data.weather.cache;
+    if (!c || Date.now() - c.fetchedAt > WEATHER_TTL) refreshWeather(data.weather);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nowTick, !!data, data && data.weather && data.weather.lat]);
 
   // Tick every minute to refresh "horas atrasada" badges and check hourly reminders
   useEffect(() => {
@@ -428,6 +464,8 @@ export default function App() {
     const fresh = [];
     const taskSlots = {};
     const routineStates = {};
+    const medStates = [];
+    let coldAlerted = false;
     const prioLabel = { baixa: "baixa", media: "média", alta: "alta" };
 
     data.tasks.forEach((t) => {
@@ -463,72 +501,96 @@ export default function App() {
       }
     });
 
+    // Remédios: aviso "coma algo antes" (se for com alimento) e, na hora da dose,
+    // cobrança de 30 em 30 min até marcar "Tomei" (no máximo 2h depois do horário).
+    (data.meds || []).forEach((m) => {
+      (m.times || []).forEach((time) => {
+        if (((m.taken || {})[todayIso] || []).includes(time)) return;
+        const [hh, mm] = time.split(":").map(Number);
+        const at = new Date(now);
+        at.setHours(hh, mm, 0, 0);
+        const stages = m.notify && m.notify.date === todayIso ? m.notify.stages || {} : {};
+        const prev = stages[time] !== undefined ? stages[time] : -2;
+        let stage = null;
+        if (nowTick >= at.getTime()) {
+          const late = Math.floor((nowTick - at.getTime()) / 60000);
+          if (late <= 120) stage = Math.min(4, Math.floor(late / 30));
+        } else if (m.withFood && m.remindBefore > 0 && nowTick >= at.getTime() - m.remindBefore * 60000) {
+          stage = -1;
+        }
+        if (stage === null || stage <= prev) return;
+        medStates.push({ id: m.id, time, stage });
+        const key = `${m.id}|${time}`;
+        if (stage === -1) {
+          const minsLeft = Math.max(1, Math.round((at.getTime() - nowTick) / 60000));
+          fresh.push({ kind: "medfood", id: key, title: "Remédio · coma algo antes", body: `${m.name} às ${time}: coma algo agora. Faltam ${minsLeft} min para a dose.` });
+        } else {
+          fresh.push({ kind: "med", id: key, title: stage === 0 ? "Remédio · hora de tomar" : "Remédio · já tomou?", body: `${m.name} (${time})` });
+        }
+      });
+    });
+
+    // Frio: no máximo um aviso por dia, entre 7h e 21h
+    const w = data.weather;
+    if (w && w.cache && w.lastColdAlert !== todayIso && now.getHours() >= 7 && now.getHours() <= 21) {
+      const cold = coldForecast(w.cache, w.threshold, nowTick);
+      if (cold) {
+        coldAlerted = true;
+        fresh.push({ kind: "cold", id: "cold", title: "Frio chegando", body: cold.text });
+      }
+    }
+
     if (fresh.length === 0) return;
 
     setData((prev) => {
       const c = structuredClone(prev);
       c.tasks.forEach((t) => { if (taskSlots[t.id]) t.lastAlertSlot = taskSlots[t.id]; });
       c.routines.forEach((r) => { if (routineStates[r.id]) r.notifyState = routineStates[r.id]; });
+      medStates.forEach(({ id, time, stage }) => {
+        const m = (c.meds || []).find((x) => x.id === id);
+        if (!m) return;
+        if (!m.notify || m.notify.date !== todayIso) m.notify = { date: todayIso, stages: {} };
+        m.notify.stages[time] = stage;
+      });
+      if (coldAlerted) c.weather = { ...DEFAULT_WEATHER, ...(c.weather || {}), lastColdAlert: todayIso };
       return c;
     });
     setAlertQueue((q) => [...q.filter((a) => !fresh.some((f) => f.kind === a.kind && f.id === a.id)), ...fresh]);
-    fresh.forEach((f) => showNativeAlert({ title: f.title, body: f.body, tag: `${f.kind}:${f.id}`, data: { kind: f.kind, id: f.id } }));
+    fresh.forEach((f) =>
+      showNativeAlert({
+        title: f.title,
+        body: f.body,
+        tag: `${f.kind}:${f.id}`,
+        data: { kind: f.kind, id: f.id },
+        actions: INFO_ALERT_KINDS.includes(f.kind) ? [{ action: "close", title: "Entendi" }] : undefined,
+      })
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nowTick, !!data]);
 
-  // Reserva na Agenda do Google: agenda os próximos alertas de cada tarefa (funcionam com o app fechado)
-  // e apaga os que sobraram quando a tarefa é concluída/removida/muda de prioridade.
-  const relaySig = data
-    ? data.tasks.map((t) => `${t.id}|${t.done ? 1 : 0}|${t.priority}`).join(",") + "#" + Math.floor(nowTick / 3600000) + "#" + (gConnected ? 1 : 0)
-    : "";
+  // Limpeza (uma vez): as tarefas não vão mais para o Google Agenda.
+  // Apaga da Agenda os alertas de tarefa que o Zelo tinha criado antes.
+  const calCleanupBusy = useRef(false);
   useEffect(() => {
-    if (!data || !gConnected) return;
-    if (relayBusy.current) { relayAgain.current = true; return; }
-    relayBusy.current = true;
+    if (!data || !gConnected || calCleanupBusy.current) return;
+    const pending = data.tasks.filter((t) => t.calAlerts && t.calAlerts.length);
+    if (pending.length === 0) return;
+    calCleanupBusy.current = true;
     (async () => {
-      const nowMs = Date.now();
-      const saveAlerts = (taskId, list) =>
-        setData((prev) => {
-          const c = structuredClone(prev);
-          const x = c.tasks.find((k) => k.id === taskId);
-          if (x) x.calAlerts = list;
-          return c;
-        });
-      try {
-        for (const t of data.tasks) {
-          const existing = (t.calAlerts || []).filter((a) => a.at > nowMs);
-          const desired = t.done ? [] : upcomingSlots(t.priority, new Date(nowMs));
-          let kept = [...existing];
-          let changed = existing.length !== (t.calAlerts || []).length;
-          try {
-            for (const a of existing.filter((x) => !desired.includes(x.at))) {
-              await gcalDelete(a.id);
-              kept = kept.filter((k) => k.id !== a.id);
-              changed = true;
-            }
-            for (const ms of desired.filter((m) => !kept.some((a) => a.at === m))) {
-              const id = await gcalInsert({
-                title: `⏰ Zelo: ${t.text}`,
-                description: `Tarefa de prioridade ${t.priority}. Abra o Zelo e toque em Concluir quando terminar.`,
-                startISO: new Date(ms).toISOString(),
-                minutes: 10,
-              });
-              kept.push({ id, at: ms });
-              changed = true;
-            }
-          } finally {
-            if (changed) saveAlerts(t.id, kept); // guarda o progresso mesmo se der erro no meio
-          }
+      for (const t of pending) {
+        for (const a of t.calAlerts) {
+          try { await gcalDelete(a.id); } catch (e) { /* já apagado ou sem acesso */ }
         }
-      } catch (e) {
-        // sessão do Google expirou ou sem internet: tenta de novo quando reconectar
-      } finally {
-        relayBusy.current = false;
-        if (relayAgain.current) { relayAgain.current = false; setRelayKick((k) => k + 1); }
       }
+      setData((prev) => {
+        const c = structuredClone(prev);
+        c.tasks.forEach((t) => { if (pending.some((p) => p.id === t.id)) t.calAlerts = []; });
+        return c;
+      });
+      calCleanupBusy.current = false;
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [relaySig, relayKick]);
+  }, [gConnected, !!data]);
 
   const requestNotifications = async () => {
     if (typeof Notification === "undefined") return;
@@ -650,12 +712,6 @@ export default function App() {
       if (r) { r.calendarCreated = true; if (eventId) r.calEventId = eventId; }
       return d;
     });
-  const saveExternalEvents = (events) =>
-    update((d) => {
-      d.externalEvents = events;
-      d.externalEventsSyncedAt = Date.now();
-      return d;
-    });
   const toggleRoutine = (id) => {
     update((d) => {
       const r = d.routines.find((x) => x.id === id);
@@ -688,18 +744,10 @@ export default function App() {
         done: false,
         remindHourly: true,
         createdAt: Date.now(),
-        calAlerts: [],
-        deadlineCalendarCreated: false,
       });
       return d;
     });
   };
-  const markDeadlineCreated = (id) =>
-    update((d) => {
-      const t = d.tasks.find((x) => x.id === id);
-      if (t) t.deadlineCalendarCreated = true;
-      return d;
-    });
   const toggleTask = (id) => {
     update((d) => {
       const t = d.tasks.find((x) => x.id === id);
@@ -778,6 +826,55 @@ export default function App() {
       d.goals = d.goals.filter((x) => x.id !== id);
       return d;
     });
+
+  // ---- saúde: clima e remédios ----
+  const setWeatherCity = async (name) => {
+    if (!name.trim()) return;
+    setWeatherError("");
+    try {
+      const g = await geocodeCity(name.trim());
+      const w = { ...DEFAULT_WEATHER, ...(data.weather || {}), ...g, cache: null };
+      update((d) => { d.weather = w; return d; });
+      refreshWeather(w);
+    } catch (e) {
+      setWeatherError("Não encontrei essa cidade. Tente escrever o nome completo.");
+    }
+  };
+  const clearWeatherCity = () =>
+    update((d) => { d.weather = { ...DEFAULT_WEATHER, threshold: (d.weather && d.weather.threshold) || 15 }; return d; });
+  const setColdThreshold = (val) =>
+    update((d) => {
+      const n = Number(val);
+      d.weather = { ...DEFAULT_WEATHER, ...(d.weather || {}), threshold: Number.isFinite(n) ? n : 15, lastColdAlert: null };
+      return d;
+    });
+
+  const addMed = ({ name: medName, times, withFood, remindBefore }) => {
+    if (!medName.trim() || times.length === 0) return;
+    update((d) => {
+      if (!d.meds) d.meds = [];
+      d.meds.push({ id: uid(), name: medName.trim(), times, withFood: !!withFood, remindBefore: withFood ? Number(remindBefore) || 30 : 0, taken: {}, notify: null });
+      return d;
+    });
+  };
+  const toggleMedDose = (id, time) => {
+    update((d) => {
+      const m = (d.meds || []).find((x) => x.id === id);
+      if (!m) return d;
+      if (!m.taken) m.taken = {};
+      const list = m.taken[today] || [];
+      m.taken[today] = list.includes(time) ? list.filter((t) => t !== time) : [...list, time];
+      // guarda só as últimas 2 semanas
+      const cutoff = toISO(addDays(new Date(), -14));
+      Object.keys(m.taken).forEach((k) => { if (k < cutoff) delete m.taken[k]; });
+      return d;
+    });
+    setAlertQueue((q) => q.filter((a) => !((a.kind === "med" || a.kind === "medfood") && a.id === `${id}|${time}`)));
+  };
+  const deleteMed = (id) => {
+    setAlertQueue((q) => q.filter((a) => !((a.kind === "med" || a.kind === "medfood") && a.id.startsWith(`${id}|`))));
+    update((d) => { d.meds = (d.meds || []).filter((x) => x.id !== id); return d; });
+  };
 
   const addAllergy = (text) => {
     if (!text.trim()) return;
@@ -951,7 +1048,7 @@ export default function App() {
 
       {/* Status de conexões */}
       <div className="mb-6">
-        <ConnectionStatus externalEvents={data.externalEvents} syncedAt={data.externalEventsSyncedAt} onSync={saveExternalEvents} gConnected={gConnected} notifPermission={notifPermission} onRequestNotifications={requestNotifications} />
+        <ConnectionStatus gConnected={gConnected} notifPermission={notifPermission} onRequestNotifications={requestNotifications} />
       </div>
 
       {/* Calendário da semana — página inicial */}
@@ -1143,12 +1240,6 @@ export default function App() {
                         )}
                       </span>
                     </button>
-                    {!t.done && t.calAlerts && t.calAlerts.length > 0 && (
-                      <span className="flex items-center gap-1 text-xs whitespace-nowrap" style={{ color: COLORS.sageDark }} title="Alertas já agendados no Google Agenda">
-                        <CalendarClock size={12} /> {t.calAlerts.length} na agenda
-                      </span>
-                    )}
-                    {t.dueDate && !t.done && <DeadlineReminderButton taskText={t.text} dueDate={t.dueDate} alreadyCreated={!!t.deadlineCalendarCreated} onDone={() => markDeadlineCreated(t.id)} />}
                     <span
                       style={{ background: p.bg, color: p.color }}
                       className="text-xs font-medium px-2 py-0.5 rounded-full whitespace-nowrap"
@@ -1417,15 +1508,29 @@ export default function App() {
         <SectionCard>
           <h3 className="zelo-display text-xl mb-1">Saúde</h3>
           <p className="text-sm mb-4" style={{ color: COLORS.inkSoft }}>
-            Cadastre suas alergias e tire foto de remédios ou alimentos para checar antes de usar.
+            Clima, remédios e alergias. O Zelo te avisa na hora certa.
           </p>
 
-          <div className="mb-5">
-            <p className="text-xs uppercase tracking-wide mb-2" style={{ color: COLORS.inkSoft }}>Minhas alergias</p>
-            <AllergyForm onAdd={addAllergy} />
-            <div className="flex flex-wrap gap-2 mt-3">
+          <WeatherSection
+            weather={data.weather || DEFAULT_WEATHER}
+            nowTick={nowTick}
+            busy={weatherBusy}
+            error={weatherError}
+            onSetCity={setWeatherCity}
+            onClearCity={clearWeatherCity}
+            onRefresh={() => refreshWeather(data.weather)}
+            onThreshold={setColdThreshold}
+          />
+
+          <div style={{ borderTop: `1px solid ${COLORS.line}` }} className="mt-5 pt-5">
+            <MedsSection meds={data.meds || []} today={today} onAdd={addMed} onToggle={toggleMedDose} onDelete={deleteMed} />
+          </div>
+
+          <div style={{ borderTop: `1px solid ${COLORS.line}` }} className="mt-5 pt-4">
+            <div className="flex flex-wrap items-center gap-2 mb-3">
+              <span className="text-sm" style={{ color: COLORS.inkSoft }}>Alergias:</span>
               {(data.allergies || []).length === 0 && (
-                <p className="text-xs italic" style={{ color: COLORS.inkSoft }}>Nenhuma alergia cadastrada ainda.</p>
+                <span className="text-xs italic" style={{ color: COLORS.inkSoft }}>nenhuma cadastrada</span>
               )}
               {(data.allergies || []).map((a) => (
                 <span
@@ -1434,22 +1539,11 @@ export default function App() {
                   className="flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full"
                 >
                   {a}
-                  <button onClick={() => removeAllergy(a)}><X size={12} /></button>
+                  <button onClick={() => removeAllergy(a)} aria-label={`Remover ${a}`}><X size={12} /></button>
                 </span>
               ))}
             </div>
-          </div>
-
-          <div style={{ borderTop: `1px solid ${COLORS.line}` }} className="pt-5">
-            <p className="text-xs uppercase tracking-wide mb-2" style={{ color: COLORS.inkSoft }}>Checar remédio ou alimento</p>
-            <PhotoChecker allergies={data.allergies || []} />
-          </div>
-
-          <div style={{ background: COLORS.butterBg, borderLeft: `4px solid ${COLORS.butter}` }} className="rounded-lg px-3 py-2.5 mt-5 flex gap-2">
-            <AlertTriangle size={16} style={{ color: COLORS.butterDark, flexShrink: 0, marginTop: 2 }} />
-            <p className="text-xs" style={{ color: COLORS.butterDark }}>
-              O Zelo identifica ingredientes e avisa sobre alergias cadastradas, mas não substitui orientação de farmacêutico ou médico, e não recomenda qual medicamento tomar. Em caso de reação alérgica ou emergência, procure atendimento imediato.
-            </p>
+            <AllergyForm onAdd={addAllergy} />
           </div>
         </SectionCard>
       )}
@@ -1489,11 +1583,6 @@ export default function App() {
       <VoiceFab categories={categories} addEntry={addEntry} addCategory={addCategory} addTask={addTask} saveNote={saveNote} />
     </div>
   );
-}
-
-async function fetchGoogleEvents() {
-  if (!isGoogleConnected()) await connectGoogle();
-  return gcalListEvents(14);
 }
 
 function friendlyGoogleError(e) {
@@ -1608,26 +1697,10 @@ function GoogleRow({ connected }) {
   );
 }
 
-function ConnectionStatus({ externalEvents, syncedAt, onSync, gConnected, notifPermission, onRequestNotifications }) {
-  const [syncStatus, setSyncStatus] = useState("idle"); // idle|loading|error
-  const [syncError, setSyncError] = useState("");
-
-  const syncEvents = async () => {
-    setSyncStatus("loading");
-    setSyncError("");
-    try {
-      const events = await fetchGoogleEvents();
-      onSync(events);
-      setSyncStatus("idle");
-    } catch (e) {
-      setSyncError(friendlyGoogleError(e));
-      setSyncStatus("error");
-    }
-  };
-
+function ConnectionStatus({ gConnected, notifPermission, onRequestNotifications }) {
   const notifTone = notifPermission === "granted" ? "connected" : notifPermission === "denied" ? "disconnected" : "warn";
   const notifText =
-    notifPermission === "granted" ? "ativadas (com botões Concluir / Fechar)" :
+    notifPermission === "granted" ? "ativadas (com botões Feito / Fazer mais tarde)" :
     notifPermission === "denied" ? "bloqueadas — libere nas configurações do navegador" :
     notifPermission === "unsupported" ? "este navegador não suporta" : "desativadas";
 
@@ -1639,7 +1712,6 @@ function ConnectionStatus({ externalEvents, syncedAt, onSync, gConnected, notifP
       </div>
       <div className="flex flex-col gap-2">
         <GoogleRow connected={gConnected} />
-        <ConnectionRow label="Microsoft / Outlook" icon={CalendarClock} tone="idle" text="em breve — precisa de uma configuração própria (Azure)" />
         <ConnectionRow label="Notificações do aparelho" icon={BellRing} tone={notifTone} text={notifText}>
           {notifPermission !== "granted" && notifPermission !== "denied" && notifPermission !== "unsupported" && (
             <button onClick={onRequestNotifications} style={{ background: COLORS.sage, color: "white" }} className="text-xs font-medium px-3 py-1 rounded-full shrink-0">
@@ -1649,107 +1721,10 @@ function ConnectionStatus({ externalEvents, syncedAt, onSync, gConnected, notifP
         </ConnectionRow>
       </div>
       <p className="text-xs mt-3" style={{ color: COLORS.inkSoft }}>
-        O Zelo só pede acesso à sua Agenda quando você toca em Conectar — nunca sozinho ao abrir o app.
-        Com o Google conectado, os alertas das tarefas também ficam agendados na Agenda e tocam mesmo com o app fechado.
+        Só as rotinas vão para o Google Agenda. Tarefas, remédios e avisos de frio ficam aqui no Zelo, com notificação no celular.
+        O Zelo só pede acesso à sua Agenda quando você toca em Conectar.
       </p>
-
-      <div style={{ borderTop: `1px solid ${COLORS.line}` }} className="pt-3 mt-3">
-        <div className="flex items-center justify-between mb-2">
-          <p className="text-xs font-semibold" style={{ color: COLORS.inkSoft }}>
-            Eventos já criados na sua Agenda (próximos 14 dias)
-          </p>
-          <button
-            onClick={syncEvents}
-            disabled={syncStatus === "loading"}
-            style={{ color: COLORS.sageDark }}
-            className="flex items-center gap-1 text-xs font-medium disabled:opacity-60"
-          >
-            {syncStatus === "loading" ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-            Sincronizar
-          </button>
-        </div>
-        {syncStatus === "error" && <p className="text-xs" style={{ color: COLORS.danger }}>{syncError}</p>}
-        {syncedAt && (
-          <p className="text-xs mb-1.5" style={{ color: COLORS.inkSoft }}>
-            Última sincronização: {new Date(syncedAt).toLocaleString("pt-BR")}
-          </p>
-        )}
-        <div className="flex flex-col gap-1 max-h-48 overflow-y-auto">
-          {(!externalEvents || externalEvents.length === 0) && (
-            <p className="text-xs italic" style={{ color: COLORS.inkSoft }}>
-              {syncedAt ? "Nenhum evento encontrado nesse período." : "Toque em Sincronizar pra trazer o que já está na sua Agenda."}
-            </p>
-          )}
-          {(externalEvents || []).map((e, i) => (
-            <div key={i} className="flex items-center gap-2 text-xs px-2 py-1.5 rounded-md" style={{ background: COLORS.cardAlt }}>
-              <span style={{ background: "#8FA3B0", width: 6, height: 6, borderRadius: "50%", flexShrink: 0 }} />
-              <span style={{ color: COLORS.ink }} className="truncate">{e.title}</span>
-              <span className="ml-auto text-[10px] shrink-0" style={{ color: COLORS.inkSoft }}>
-                {fmtDate(e.date)}{e.time ? ` ${e.time}` : ""}
-              </span>
-            </div>
-          ))}
-        </div>
-      </div>
     </SectionCard>
-  );
-}
-
-async function createCalendarEvents(eventList) {
-  // eventList: [{ iso, title, desc }]
-  if (!isGoogleConnected()) await connectGoogle();
-  for (const e of eventList) {
-    await gcalInsert({ title: e.title, description: e.desc, startISO: e.iso, minutes: 15 });
-  }
-  return true;
-}
-
-function buildDeadlineEvents(taskText, dueDateISO) {
-  const due = new Date(dueDateISO + "T09:00:00");
-  const offsets = [7, 3, 1];
-  return offsets
-    .map((o) => { const d = new Date(due); d.setDate(d.getDate() - o); return { d, o }; })
-    .filter(({ d }) => d.getTime() > Date.now())
-    .map(({ d, o }) => ({
-      iso: d.toISOString(),
-      title: `Prazo chegando: ${taskText} · Zelo`,
-      desc: `Faltam ${o} dia${o > 1 ? "s" : ""} para o prazo.`,
-    }));
-}
-
-function DeadlineReminderButton({ taskText, dueDate, alreadyCreated, onDone }) {
-  const [status, setStatus] = useState(alreadyCreated ? "done" : "idle");
-  const create = async () => {
-    setStatus("loading");
-    try {
-      const events = buildDeadlineEvents(taskText, dueDate);
-      if (events.length > 0) await createCalendarEvents(events);
-      setStatus("done");
-      if (onDone) onDone();
-    } catch (e) {
-      setStatus("error");
-    }
-  };
-  // Só cria sozinho se o Google já estiver conectado; senão espera um toque (o login do Google exige um toque).
-  useEffect(() => { if (!alreadyCreated && isGoogleConnected()) create(); }, []);
-  if (status === "done") {
-    return (
-      <span className="flex items-center gap-1 text-xs whitespace-nowrap" style={{ color: COLORS.butterDark }}>
-        <CalendarClock size={12} /> prazos na agenda
-      </span>
-    );
-  }
-  return (
-    <button
-      onClick={create}
-      disabled={status === "loading"}
-      title="Criar lembretes 7, 3 e 1 dia antes do prazo"
-      style={{ color: COLORS.inkSoft }}
-      className="flex items-center gap-1 text-xs px-1.5 py-1 rounded-md hover:bg-black/5 disabled:opacity-60 whitespace-nowrap"
-    >
-      {status === "loading" ? <Loader2 size={12} className="animate-spin" /> : <CalendarClock size={12} />}
-      {status === "error" ? "tentar de novo" : status === "loading" ? "" : "prazo"}
-    </button>
   );
 }
 
@@ -1818,21 +1793,30 @@ function RoutineCalendarButton({ routineText, time, days, alreadyCreated, onDone
   );
 }
 
-// Alerta na tela: um para tarefas (rosa) e outro para rotinas (verde), com Fechar / Concluir
+// Alerta na tela. Tarefas/rotinas/remédios: "Fazer mais tarde" + "Feito".
+// "Fazer mais tarde" só fecha: o aviso volta no próximo horário do ciclo.
+// Avisos informativos (coma algo antes, frio): "Fechar" + "Entendi".
+const INFO_ALERT_KINDS = ["medfood", "cold"];
+const ALERT_STYLES = {
+  task: { accent: COLORS.rose, dark: COLORS.roseDark, later: "Fazer mais tarde", primary: "Feito", done: true },
+  routine: { accent: COLORS.sage, dark: COLORS.sageDark, later: "Mais tarde", primary: "Feito", done: true },
+  med: { accent: COLORS.sage, dark: COLORS.sageDark, later: "Mais tarde", primary: "Tomei", done: true },
+  medfood: { accent: COLORS.butter, dark: COLORS.butterDark, later: "Fechar", primary: "Entendi", done: false },
+  cold: { accent: "#8FA3B0", dark: "#3F5563", later: "Fechar", primary: "Entendi", done: false },
+};
+
 function AlertCenter({ queue, onDone, onClose }) {
   if (!queue || queue.length === 0) return null;
   const a = queue[0];
-  const isTask = a.kind === "task";
-  const accent = isTask ? COLORS.rose : COLORS.sage;
-  const accentDark = isTask ? COLORS.roseDark : COLORS.sageDark;
+  const st = ALERT_STYLES[a.kind] || ALERT_STYLES.task;
   return (
     <div style={{ position: "fixed", left: 0, right: 0, bottom: 0, zIndex: 60, pointerEvents: "none" }} className="p-3 flex justify-center">
       <div
-        style={{ background: COLORS.card, border: `2px solid ${accent}`, boxShadow: "0 10px 30px rgba(58,50,38,0.3)", pointerEvents: "auto" }}
+        style={{ background: COLORS.card, border: `2px solid ${st.accent}`, boxShadow: "0 10px 30px rgba(58,50,38,0.3)", pointerEvents: "auto" }}
         className="w-full max-w-md rounded-2xl p-4"
       >
         <div className="flex items-center justify-between mb-1">
-          <p className="text-xs font-semibold uppercase tracking-wide flex items-center gap-1.5" style={{ color: accentDark }}>
+          <p className="text-xs font-semibold uppercase tracking-wide flex items-center gap-1.5" style={{ color: st.dark }}>
             <BellRing size={13} /> {a.title}
           </p>
           {queue.length > 1 && <span className="text-xs" style={{ color: COLORS.inkSoft }}>+{queue.length - 1} aguardando</span>}
@@ -1844,14 +1828,14 @@ function AlertCenter({ queue, onDone, onClose }) {
             style={{ border: `1px solid ${COLORS.line}`, color: COLORS.inkSoft, flex: 1 }}
             className="rounded-xl py-3 text-sm font-medium"
           >
-            Fechar
+            {st.later}
           </button>
           <button
-            onClick={() => onDone(a.kind, a.id)}
+            onClick={() => (st.done ? onDone(a.kind, a.id) : onClose(a.kind, a.id))}
             style={{ background: COLORS.sage, color: "white", flex: 2 }}
             className="rounded-xl py-3 text-sm font-semibold flex items-center justify-center gap-1.5"
           >
-            <CheckCircle2 size={16} /> {isTask ? "Concluir" : "Feito"}
+            {st.done && <CheckCircle2 size={16} />} {st.primary}
           </button>
         </div>
       </div>
@@ -2360,145 +2344,6 @@ function AllergyForm({ onAdd }) {
   );
 }
 
-function PhotoChecker({ allergies }) {
-  const [image, setImage] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState(null);
-  const [error, setError] = useState("");
-
-  const handleFile = (file) => {
-    if (!file) return;
-    setResult(null);
-    setError("");
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = reader.result;
-      const base64 = dataUrl.split(",")[1];
-      setImage({ base64, mediaType: file.type, previewUrl: dataUrl });
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const analyze = async () => {
-    if (!image) return;
-    setLoading(true);
-    setError("");
-    setResult(null);
-    try {
-      const prompt = `Você está vendo a foto de um rótulo de remédio ou embalagem de alimento. Responda APENAS com um JSON válido, sem markdown, sem texto extra, no formato exato:
-{"itemName": "nome do produto", "type": "medicamento" ou "alimento" ou "desconhecido", "activeSubstances": ["princípios ativos, se remédio"], "ingredients": ["ingredientes, se alimento"], "notes": "observação curta se o rótulo estiver ilegível ou incompleto"}
-Se não conseguir identificar o produto pela imagem, retorne itemName como "Não identificado" e explique em notes.`;
-
-      const response = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: "claude-sonnet-4-6",
-          max_tokens: 1000,
-          messages: [
-            {
-              role: "user",
-              content: [
-                { type: "image", source: { type: "base64", media_type: image.mediaType, data: image.base64 } },
-                { type: "text", text: prompt },
-              ],
-            },
-          ],
-        }),
-      });
-      const respJson = await response.json();
-      const text = (respJson.content || []).map((b) => b.text || "").join("");
-      const clean = text.replace(/```json|```/g, "").trim();
-      const parsed = JSON.parse(clean);
-
-      const allTerms = [...(parsed.activeSubstances || []), ...(parsed.ingredients || [])];
-      const matches = [];
-      allergies.forEach((allergy) => {
-        const found = allTerms.some((term) =>
-          term.toLowerCase().includes(allergy.toLowerCase()) || allergy.toLowerCase().includes(term.toLowerCase())
-        );
-        if (found) matches.push(allergy);
-      });
-
-      setResult({ ...parsed, matches });
-    } catch (e) {
-      setError("Não consegui analisar essa imagem agora. Tente novamente com uma foto mais nítida do rótulo.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <div>
-      <div className="flex flex-wrap items-center gap-3">
-        <label
-          style={{ background: COLORS.cardAlt, border: `1px dashed ${COLORS.line}`, color: COLORS.inkSoft }}
-          className="flex items-center gap-2 px-4 py-3 rounded-lg text-sm cursor-pointer"
-        >
-          <Camera size={16} />
-          {image ? "Trocar foto" : "Escolher foto"}
-          <input type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => handleFile(e.target.files[0])} />
-        </label>
-        {image && (
-          <img src={image.previewUrl} alt="Prévia" className="h-16 w-16 object-cover rounded-lg" style={{ border: `1px solid ${COLORS.line}` }} />
-        )}
-        {image && (
-          <button
-            onClick={analyze}
-            disabled={loading}
-            style={{ background: COLORS.sage, color: "white" }}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium disabled:opacity-60"
-          >
-            {loading ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />}
-            {loading ? "Analisando..." : "Analisar"}
-          </button>
-        )}
-      </div>
-
-      {error && <p className="text-xs mt-3" style={{ color: COLORS.danger }}>{error}</p>}
-
-      {result && (
-        <div className="mt-4">
-          {result.matches.length > 0 ? (
-            <div style={{ background: COLORS.dangerBg, borderLeft: `4px solid ${COLORS.danger}` }} className="rounded-lg px-4 py-3 mb-3">
-              <p className="text-sm font-semibold flex items-center gap-1.5" style={{ color: COLORS.danger }}>
-                <AlertTriangle size={15} /> Atenção: contém algo da sua lista de alergias
-              </p>
-              <p className="text-sm mt-1" style={{ color: COLORS.danger }}>
-                Encontrado: {result.matches.join(", ")}. Não use sem confirmar com um profissional.
-              </p>
-            </div>
-          ) : (
-            <div style={{ background: COLORS.sageBg, borderLeft: `4px solid ${COLORS.sage}` }} className="rounded-lg px-4 py-3 mb-3">
-              <p className="text-sm font-semibold flex items-center gap-1.5" style={{ color: COLORS.sageDark }}>
-                <ShieldCheck size={15} /> Nada da sua lista de alergias identificado
-              </p>
-            </div>
-          )}
-
-          <div style={{ background: COLORS.cardAlt, border: `1px solid ${COLORS.line}` }} className="rounded-lg p-3">
-            <p className="text-sm font-medium">{result.itemName}</p>
-            <p className="text-xs mb-2" style={{ color: COLORS.inkSoft }}>{result.type}</p>
-            {(result.activeSubstances || []).length > 0 && (
-              <p className="text-xs" style={{ color: COLORS.ink }}>
-                <span style={{ color: COLORS.inkSoft }}>Princípios ativos: </span>
-                {result.activeSubstances.join(", ")}
-              </p>
-            )}
-            {(result.ingredients || []).length > 0 && (
-              <p className="text-xs mt-1" style={{ color: COLORS.ink }}>
-                <span style={{ color: COLORS.inkSoft }}>Ingredientes: </span>
-                {result.ingredients.join(", ")}
-              </p>
-            )}
-            {result.notes && <p className="text-xs mt-2 italic" style={{ color: COLORS.inkSoft }}>{result.notes}</p>}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
 function RoutineForm({ onAdd }) {
   const [text, setText] = useState("");
   const [time, setTime] = useState("");
@@ -2625,6 +2470,242 @@ function GoalForm({ onAdd }) {
       <input placeholder="unid." value={unit} onChange={(e) => setUnit(e.target.value)} style={{ background: COLORS.cardAlt, border: `1px solid ${COLORS.line}`, color: COLORS.ink }} className="rounded-lg px-2 py-2 text-sm outline-none w-20" />
       <input type="date" value={deadline} onChange={(e) => setDeadline(e.target.value)} style={{ background: COLORS.cardAlt, border: `1px solid ${COLORS.line}`, color: COLORS.ink }} className="rounded-lg px-2 py-2 text-sm outline-none" />
       <button onClick={submit} style={{ background: COLORS.ink, color: COLORS.card }} className="rounded-lg px-3 flex items-center justify-center"><Plus size={16} /></button>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* SAÚDE — clima e frio (Open-Meteo, gratuito e sem chave) e remédios  */
+/* ------------------------------------------------------------------ */
+const WEATHER_TTL = 3 * 3600000; // atualiza a previsão a cada 3h
+
+async function geocodeCity(name) {
+  const r = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=1&language=pt&format=json`);
+  if (!r.ok) throw new Error("geocode");
+  const j = await r.json();
+  const g = j.results && j.results[0];
+  if (!g) throw new Error("not_found");
+  return { city: [g.name, g.admin1].filter(Boolean).join(", "), lat: g.latitude, lon: g.longitude };
+}
+
+async function fetchWeather(lat, lon) {
+  const url =
+    `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
+    "&current=temperature_2m,apparent_temperature&hourly=temperature_2m" +
+    "&daily=temperature_2m_min,temperature_2m_max&timezone=auto&forecast_days=3";
+  const r = await fetch(url);
+  if (!r.ok) throw new Error("weather");
+  const j = await r.json();
+  return {
+    fetchedAt: Date.now(),
+    temp: j.current.temperature_2m,
+    feels: j.current.apparent_temperature,
+    today: { min: j.daily.temperature_2m_min[0], max: j.daily.temperature_2m_max[0] },
+    tomorrow: { min: j.daily.temperature_2m_min[1], max: j.daily.temperature_2m_max[1] },
+    hourly: j.hourly.time.map((t, i) => ({ t, temp: j.hourly.temperature_2m[i] })),
+  };
+}
+
+const round = (n) => Math.round(Number(n));
+
+// Procura, nas próximas 30h, a primeira hora abaixo do limite escolhido.
+function coldForecast(cache, threshold, nowMs) {
+  if (!cache || !cache.hourly) return null;
+  const limit = Number(threshold);
+  const upcoming = cache.hourly
+    .map((h) => ({ at: new Date(h.t), temp: h.temp }))
+    .filter((h) => h.at.getTime() > nowMs - 3600000 && h.at.getTime() <= nowMs + 30 * 3600000);
+  if (upcoming.length === 0) return null;
+  const min = Math.min(...upcoming.map((h) => h.temp));
+  if (cache.temp < limit) {
+    return { text: `Agora está fazendo ${round(cache.temp)}°C. Mínima prevista: ${round(min)}°C. Leve um agasalho.` };
+  }
+  const first = upcoming.find((h) => h.temp < limit);
+  if (!first) return null;
+  const todayIso = toISO(new Date(nowMs));
+  const dayIso = toISO(first.at);
+  const dayWord = dayIso === todayIso ? "Hoje" : dayIso === toISO(addDays(new Date(nowMs), 1)) ? "Amanhã" : fmtDate(dayIso);
+  const hh = String(first.at.getHours()).padStart(2, "0");
+  return { text: `${dayWord} às ${hh}h a temperatura cai para ${round(first.temp)}°C. Mínima prevista: ${round(min)}°C.` };
+}
+
+function WeatherSection({ weather, nowTick, busy, error, onSetCity, onClearCity, onRefresh, onThreshold }) {
+  const [cityDraft, setCityDraft] = useState("");
+  const c = weather.cache;
+  const cold = coldForecast(c, weather.threshold, nowTick);
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="text-xs uppercase tracking-wide" style={{ color: COLORS.inkSoft }}>Clima e frio</p>
+
+      {weather.lat == null ? (
+        <div className="flex gap-2">
+          <TextInput
+            placeholder="Sua cidade (ex: Curitiba)"
+            value={cityDraft}
+            onChange={(e) => setCityDraft(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && onSetCity(cityDraft)}
+          />
+          <button onClick={() => onSetCity(cityDraft)} style={{ background: COLORS.ink, color: COLORS.card }} className="rounded-lg px-3 text-xs shrink-0">
+            Salvar
+          </button>
+        </div>
+      ) : (
+        <div style={{ background: COLORS.cardAlt, border: `1px solid ${COLORS.line}` }} className="rounded-xl p-4">
+          <div className="flex items-center justify-between">
+            <span className="text-xs" style={{ color: COLORS.inkSoft }}>{weather.city || "Sua cidade"}</span>
+            <div className="flex items-center gap-1">
+              <button onClick={onRefresh} title="Atualizar" aria-label="Atualizar clima" className="p-1 rounded-md hover:bg-black/5" style={{ color: COLORS.inkSoft }}>
+                {busy ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+              </button>
+              <button onClick={onClearCity} className="text-[11px] underline" style={{ color: COLORS.inkSoft }}>trocar</button>
+            </div>
+          </div>
+          {c ? (
+            <>
+              <div className="flex items-baseline gap-2 mt-1">
+                <span className="zelo-display text-4xl font-semibold">{round(c.temp)}°</span>
+                <span className="text-sm" style={{ color: COLORS.inkSoft }}>sensação {round(c.feels)}°</span>
+              </div>
+              <p className="text-xs mt-1" style={{ color: COLORS.inkSoft }}>
+                Hoje: mín {round(c.today.min)}° · máx {round(c.today.max)}° | Amanhã: mín {round(c.tomorrow.min)}° · máx {round(c.tomorrow.max)}°
+              </p>
+            </>
+          ) : (
+            <p className="text-sm mt-1" style={{ color: COLORS.inkSoft }}>{busy ? "Buscando a previsão..." : "Sem previsão ainda."}</p>
+          )}
+        </div>
+      )}
+      {error && <p className="text-xs" style={{ color: COLORS.danger }}>{error}</p>}
+
+      <label className="flex items-center gap-2 text-sm">
+        Avisar quando ficar abaixo de
+        <input
+          type="number"
+          defaultValue={weather.threshold}
+          onBlur={(e) => onThreshold(e.target.value)}
+          style={{ background: COLORS.cardAlt, border: `1px solid ${COLORS.line}`, color: COLORS.ink }}
+          className="w-14 rounded-md px-2 py-1 text-sm text-center outline-none"
+        />
+        °C
+      </label>
+
+      {cold && (
+        <div style={{ background: "#E2E8EC", borderLeft: "4px solid #8FA3B0" }} className="rounded-lg px-3 py-2.5">
+          <p className="text-sm font-semibold" style={{ color: "#3F5563" }}>Frio chegando</p>
+          <p className="text-sm" style={{ color: COLORS.ink }}>{cold.text}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function parseTimes(text) {
+  const found = (text.match(/\d{1,2}[:h]\d{2}|\d{1,2}h/g) || []).map((t) => {
+    const [h, m] = t.replace("h", ":").split(":");
+    const hh = Math.min(23, Number(h));
+    const mm = Math.min(59, Number(m || 0));
+    return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+  });
+  return [...new Set(found)].sort();
+}
+
+function MedForm({ onAdd, onCancel }) {
+  const [medName, setMedName] = useState("");
+  const [timesText, setTimesText] = useState("");
+  const [withFood, setWithFood] = useState(false);
+  const [remindBefore, setRemindBefore] = useState(30);
+  const times = parseTimes(timesText);
+  const submit = () => {
+    if (!medName.trim() || times.length === 0) return;
+    onAdd({ name: medName, times, withFood, remindBefore });
+    onCancel();
+  };
+  return (
+    <div style={{ background: COLORS.cardAlt, border: `1px solid ${COLORS.line}` }} className="rounded-xl p-3 flex flex-col gap-2">
+      <TextInput placeholder="Nome do remédio" value={medName} onChange={(e) => setMedName(e.target.value)} />
+      <TextInput placeholder="Horários (ex: 08:00, 20:00)" value={timesText} onChange={(e) => setTimesText(e.target.value)} />
+      {timesText && (
+        <p className="text-xs" style={{ color: COLORS.inkSoft }}>
+          {times.length ? `Doses: ${times.join(" · ")}` : "Não entendi os horários. Use o formato 08:00, 20:00."}
+        </p>
+      )}
+      <label className="flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={withFood} onChange={(e) => setWithFood(e.target.checked)} />
+        Tomar com alimento
+      </label>
+      {withFood && (
+        <label className="flex items-center gap-2 text-sm">
+          Avisar para comer
+          <input
+            type="number"
+            value={remindBefore}
+            onChange={(e) => setRemindBefore(e.target.value)}
+            style={{ background: COLORS.card, border: `1px solid ${COLORS.line}`, color: COLORS.ink }}
+            className="w-14 rounded-md px-2 py-1 text-sm text-center outline-none"
+          />
+          min antes
+        </label>
+      )}
+      <div className="flex gap-2 mt-1">
+        <button onClick={onCancel} style={{ border: `1px solid ${COLORS.line}`, color: COLORS.inkSoft }} className="flex-1 rounded-lg py-2 text-sm">Cancelar</button>
+        <button onClick={submit} style={{ background: COLORS.sage, color: "white" }} className="flex-1 rounded-lg py-2 text-sm font-medium">Salvar remédio</button>
+      </div>
+    </div>
+  );
+}
+
+function MedsSection({ meds, today, onAdd, onToggle, onDelete }) {
+  const [adding, setAdding] = useState(false);
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-between">
+        <p className="text-xs uppercase tracking-wide" style={{ color: COLORS.inkSoft }}>Meus remédios</p>
+        {!adding && (
+          <button onClick={() => setAdding(true)} className="text-sm font-medium px-2 py-1 rounded-md hover:bg-black/5" style={{ color: COLORS.ink }}>
+            + adicionar
+          </button>
+        )}
+      </div>
+      {adding && <MedForm onAdd={onAdd} onCancel={() => setAdding(false)} />}
+      {meds.length === 0 && !adding && <EmptyState text="Nenhum remédio cadastrado. Toque em + adicionar." />}
+      {meds.map((m) => {
+        const taken = (m.taken && m.taken[today]) || [];
+        return (
+          <div key={m.id} style={{ background: COLORS.cardAlt, border: `1px solid ${COLORS.line}` }} className="rounded-xl p-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <p className="text-base font-medium">{m.name}</p>
+                <p className="text-xs" style={{ color: COLORS.inkSoft }}>
+                  {m.withFood ? `com alimento · aviso ${m.remindBefore} min antes` : "sem restrição de alimento"}
+                </p>
+              </div>
+              <IconBtn onClick={() => onDelete(m.id)} title="Remover" danger>
+                <Trash2 size={14} />
+              </IconBtn>
+            </div>
+            <div className="flex flex-wrap gap-2 mt-3">
+              {(m.times || []).map((t) => {
+                const done = taken.includes(t);
+                return (
+                  <button
+                    key={t}
+                    onClick={() => onToggle(m.id, t)}
+                    style={{
+                      background: done ? COLORS.sageBg : COLORS.card,
+                      border: `1px solid ${done ? COLORS.sageDark : COLORS.line}`,
+                      color: done ? COLORS.sageDark : COLORS.ink,
+                    }}
+                    className="flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-full"
+                  >
+                    {done ? <CheckCircle2 size={14} /> : <Circle size={14} />}
+                    {done ? `${t} tomado` : `${t} · marcar tomado`}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
     </div>
   );
 }

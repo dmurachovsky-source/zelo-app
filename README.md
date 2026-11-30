@@ -2,11 +2,19 @@
 
 ## O que já vem pronto
 - Rotina, Tarefas, Orçamento, Metas, Saúde, Ideias, Pensamentos (com desenho) — tudo funciona 100% de graça, sem chave nenhuma.
+- Saúde: clima da sua cidade com aviso de frio (previsão gratuita da Open-Meteo, sem chave), remédios com horários,
+  aviso de "coma algo antes" e botão "Tomei", e lista de alergias.
+- Avisos com botões: tarefas e rotinas mostram "Feito" e "Fazer mais tarde". "Fazer mais tarde" só fecha o aviso;
+  ele volta no próximo horário do ciclo (prioridade alta: de hora em hora; média: a cada 4h; baixa: 1x por dia).
 - Instalável como app de verdade no Android/iOS (PWA), sem loja de aplicativo.
 
 ## O que precisa da sua chave de API (opcional)
-- Checagem de foto (remédio/alimento), botão de voz, respostas do Zelo em Ideias/Pensamentos.
+- Botão de voz e respostas do Zelo em Ideias/Pensamentos.
 - Sem a chave, o app inteiro funciona normalmente — só essas partes ficam inativas até você configurar.
+
+## Agenda do Google
+Só as **rotinas** vão para o Google Agenda. Tarefas, remédios e avisos de frio ficam no próprio Zelo, com notificação
+no celular. O Zelo também não traz mais as reuniões/eventos da Agenda para dentro do app.
 
 ## ⚠️ Sobre a Agenda (Google/Microsoft)
 A conexão que você tinha dentro do Claude **não é transferida automaticamente**. Fora do Claude, criar eventos
@@ -65,7 +73,7 @@ Em cerca de 1 minuto você tem uma URL sua, tipo `zelo-app-seunome.vercel.app`.
 
 1. Crie uma conta em [console.anthropic.com](https://console.anthropic.com) e gere uma chave de API.
 2. Abra o Zelo, toque no ⚙️ no canto inferior esquerdo, cole a chave, salve.
-3. As funções de IA (foto, voz, Ideias/Pensamentos) voltam a funcionar.
+3. As funções de IA (voz, Ideias/Pensamentos) voltam a funcionar.
 
 ## Ícones do app
 Os arquivos `public/icon-192.png` e `public/icon-512.png` são placeholders simples. Troque por um ícone seu
