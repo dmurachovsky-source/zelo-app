@@ -3,7 +3,8 @@ import {
   Sun, Moon, CloudSun, CheckCircle2, Circle, Plus, Trash2, Wallet,
   Target, ListChecks, Bell, TrendingUp, TrendingDown, X, PiggyBank,
   Flame, Sparkles, Heart, Loader2, Clock, BellRing,
-  Mic, NotebookPen, History, CalendarClock, Send, Lightbulb, PenTool, RefreshCw
+  Mic, NotebookPen, History, CalendarClock, Send, Lightbulb, PenTool, RefreshCw,
+  Timer, Inbox, Play, Pause, Angry, Frown, Meh, Smile, Laugh
 } from "lucide-react";
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend, CartesianGrid
@@ -122,6 +123,24 @@ function IconBtn({ onClick, children, title, danger }) {
     </button>
   );
 }
+
+// Bronca de mãe: o aviso de tarefa vai ficando mais firme a cada vez que é ignorado.
+// O último nível oferece o Foco.
+const NAG_MESSAGES = [
+  "Ei, você esqueceu disso. Precisa fazer urgente.",
+  "Caralho, essa tarefa ainda tá aqui!",
+  "Para de enrolar e faz essa porra agora, antes que dê merda.",
+  "Eu sei que você consegue. Faz só 10 minutos comigo.",
+];
+
+const MOOD_LEVELS = [
+  { v: 1, label: "Muito mal", color: "#B6533F", Icon: Angry },
+  { v: 2, label: "Mal", color: "#C97B84", Icon: Frown },
+  { v: 3, label: "Mais ou menos", color: "#E0A93A", Icon: Meh },
+  { v: 4, label: "Bem", color: "#7C8B6F", Icon: Smile },
+  { v: 5, label: "Muito bem", color: "#4A5840", Icon: Laugh },
+];
+const MOOD_HOUR = 14; // pergunta do meio do dia
 
 const DEFAULT_WEATHER = { city: null, lat: null, lon: null, threshold: 15, cache: null, lastColdAlert: null };
 
@@ -325,9 +344,12 @@ export default function App() {
   const [alertQueue, setAlertQueue] = useState([]);
   const [gConnected, setGConnected] = useState(isGoogleConnected());
   const doneParamHandled = useRef(false);
+  const captureParamHandled = useRef(false);
   const [weatherBusy, setWeatherBusy] = useState(false);
   const [weatherError, setWeatherError] = useState("");
   const weatherBusyRef = useRef(false);
+  const [focus, setFocus] = useState(null); // { id, text } ou { id: null, text: "" } para foco livre
+  const [captureAuto, setCaptureAuto] = useState(false);
 
   // Conclui uma tarefa/rotina/dose de remédio vinda de um alerta (botão "Feito" / "Tomei")
   const completeItem = (kind, id) => {
@@ -361,7 +383,7 @@ export default function App() {
     (async () => {
       try {
         const res = await window.storage.get("zelo-data");
-        const defaults = { routines: [], tasks: [], budget: DEFAULT_BUDGET, goals: [], userName: "", allergies: [], notes: [], meds: [], weather: DEFAULT_WEATHER };
+        const defaults = { routines: [], tasks: [], budget: DEFAULT_BUDGET, goals: [], userName: "", allergies: [], notes: [], meds: [], weather: DEFAULT_WEATHER, inbox: [], moods: {}, moodAskedDate: null };
         if (res && res.value) {
           const parsed = JSON.parse(res.value);
           // Reuniões/eventos do Google Agenda não são mais trazidos pro Zelo
@@ -372,7 +394,7 @@ export default function App() {
           setData(defaults);
         }
       } catch (e) {
-        setData({ routines: [], tasks: [], budget: DEFAULT_BUDGET, goals: [], userName: "", allergies: [], notes: [], meds: [], weather: DEFAULT_WEATHER });
+        setData({ routines: [], tasks: [], budget: DEFAULT_BUDGET, goals: [], userName: "", allergies: [], notes: [], meds: [], weather: DEFAULT_WEATHER, inbox: [], moods: {}, moodAskedDate: null });
       } finally {
         setLoading(false);
         loaded.current = true;
@@ -454,6 +476,16 @@ export default function App() {
     }
   }, [loading, data]);
 
+  // Atalho de captura por voz (o futuro widget abre o Zelo com ?capturar=1)
+  useEffect(() => {
+    if (loading || !data || captureParamHandled.current) return;
+    captureParamHandled.current = true;
+    if (new URLSearchParams(window.location.search).get("capturar") === "1") {
+      setCaptureAuto(true);
+      window.history.replaceState({}, "", window.location.pathname);
+    }
+  }, [loading, data]);
+
   // Motor de alertas:
   //  - tarefas: baixa 1x/dia, média a cada 4h, alta de hora em hora (até concluir)
   //  - rotinas: na hora marcada e depois de 30 em 30 min (até confirmar "Feito")
@@ -466,6 +498,7 @@ export default function App() {
     const routineStates = {};
     const medStates = [];
     let coldAlerted = false;
+    let moodAsked = false;
     const prioLabel = { baixa: "baixa", media: "média", alta: "alta" };
 
     data.tasks.forEach((t) => {
@@ -474,8 +507,17 @@ export default function App() {
       if (!slot) return;
       const last = t.lastAlertSlot || t.createdAt || 0;
       if (slot.getTime() > last) {
-        taskSlots[t.id] = slot.getTime();
-        fresh.push({ kind: "task", id: t.id, title: `Tarefa · prioridade ${prioLabel[t.priority] || "média"}`, body: t.text });
+        const count = (t.alertCount || 0) + 1;
+        const level = Math.min(NAG_MESSAGES.length, count);
+        taskSlots[t.id] = { slot: slot.getTime(), count };
+        fresh.push({
+          kind: "task",
+          id: t.id,
+          title: `Tarefa · prioridade ${prioLabel[t.priority] || "média"}`,
+          nag: NAG_MESSAGES[level - 1],
+          level,
+          body: t.text,
+        });
       }
     });
 
@@ -540,12 +582,30 @@ export default function App() {
       }
     }
 
+    // Pergunta do meio do dia: como você está? (uma vez por dia, a partir das 14h)
+    if (now.getHours() >= MOOD_HOUR && now.getHours() <= 21 && !(data.moods || {})[todayIso] && data.moodAskedDate !== todayIso) {
+      moodAsked = true;
+      const openToday = data.tasks.filter((t) => !t.done && t.dueDate && t.dueDate <= todayIso).length;
+      fresh.push({
+        kind: "mood",
+        id: todayIso,
+        title: "Como você está?",
+        busy: openToday >= 3,
+        body: openToday >= 3
+          ? `Você tem ${openToday} tarefas para hoje. Está conseguindo fazer tudo, ou precisa de um momento de foco?`
+          : "Me conta como você está se sentindo agora.",
+      });
+    }
+
     if (fresh.length === 0) return;
 
     setData((prev) => {
       const c = structuredClone(prev);
-      c.tasks.forEach((t) => { if (taskSlots[t.id]) t.lastAlertSlot = taskSlots[t.id]; });
+      c.tasks.forEach((t) => {
+        if (taskSlots[t.id]) { t.lastAlertSlot = taskSlots[t.id].slot; t.alertCount = taskSlots[t.id].count; }
+      });
       c.routines.forEach((r) => { if (routineStates[r.id]) r.notifyState = routineStates[r.id]; });
+      if (moodAsked) c.moodAskedDate = todayIso;
       medStates.forEach(({ id, time, stage }) => {
         const m = (c.meds || []).find((x) => x.id === id);
         if (!m) return;
@@ -558,11 +618,13 @@ export default function App() {
     setAlertQueue((q) => [...q.filter((a) => !fresh.some((f) => f.kind === a.kind && f.id === a.id)), ...fresh]);
     fresh.forEach((f) =>
       showNativeAlert({
-        title: f.title,
+        title: f.kind === "task" ? f.nag : f.title,
         body: f.body,
         tag: `${f.kind}:${f.id}`,
         data: { kind: f.kind, id: f.id },
-        actions: INFO_ALERT_KINDS.includes(f.kind) ? [{ action: "close", title: "Entendi" }] : undefined,
+        actions:
+          f.kind === "mood" ? [{ action: "close", title: "Responder depois" }] :
+          INFO_ALERT_KINDS.includes(f.kind) ? [{ action: "close", title: "Entendi" }] : undefined,
       })
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -876,6 +938,50 @@ export default function App() {
     update((d) => { d.meds = (d.meds || []).filter((x) => x.id !== id); return d; });
   };
 
+  // ---- humor do dia ----
+  const recordMood = (score, note = "") => {
+    update((d) => {
+      if (!d.moods) d.moods = {};
+      d.moods[today] = { score, note: note.trim(), at: Date.now() };
+      d.moodAskedDate = today;
+      return d;
+    });
+    setAlertQueue((q) => q.filter((a) => a.kind !== "mood"));
+  };
+
+  // ---- caixa de entrada (captura rápida) ----
+  const addInbox = (text) => {
+    if (!text.trim()) return;
+    update((d) => {
+      if (!d.inbox) d.inbox = [];
+      d.inbox.unshift({ id: uid(), text: text.trim(), at: Date.now() });
+      return d;
+    });
+  };
+  const removeInbox = (id) => update((d) => { d.inbox = (d.inbox || []).filter((x) => x.id !== id); return d; });
+  const inboxToTask = (item, priority) => {
+    addTask(item.text, "", "", priority || "media", false);
+    removeInbox(item.id);
+  };
+  const inboxToNote = (item) => {
+    saveNote(item.text, "", null);
+    removeInbox(item.id);
+  };
+
+  // ---- foco ----
+  const openFocus = (task) => setFocus(task ? { id: task.id, text: task.text } : { id: null, text: "" });
+  const finishFocusTask = (id) => {
+    if (id) {
+      update((d) => {
+        const t = d.tasks.find((x) => x.id === id);
+        if (t) t.done = true;
+        return d;
+      });
+      setAlertQueue((q) => q.filter((a) => !(a.kind === "task" && a.id === id)));
+    }
+    setFocus(null);
+  };
+
   const addAllergy = (text) => {
     if (!text.trim()) return;
     update((d) => {
@@ -1046,6 +1152,24 @@ export default function App() {
         </div>
       )}
 
+      {/* Tarefas em aberto, por urgência — página inicial */}
+      <div className="mb-6">
+        <OpenTasksBoard tasks={data.tasks} today={today} onToggle={toggleTask} onFocus={openFocus} />
+      </div>
+
+      {/* Caixa de entrada: captura rápida por voz ou texto */}
+      <div className="mb-6">
+        <InboxCard
+          items={data.inbox || []}
+          autoStart={captureAuto}
+          onAutoStarted={() => setCaptureAuto(false)}
+          onAdd={addInbox}
+          onToTask={inboxToTask}
+          onToNote={inboxToNote}
+          onDelete={removeInbox}
+        />
+      </div>
+
       {/* Status de conexões */}
       <div className="mb-6">
         <ConnectionStatus gConnected={gConnected} notifPermission={notifPermission} onRequestNotifications={requestNotifications} />
@@ -1057,6 +1181,11 @@ export default function App() {
           <h3 className="zelo-display text-lg mb-3">Sua semana</h3>
           <CalendarView items={buildCalendarItems(data)} defaultMode="week" />
         </SectionCard>
+      </div>
+
+      {/* Como você se sentiu — check-in e gráfico do mês */}
+      <div className="mb-6">
+        <MoodCard moods={data.moods || {}} today={today} onRecord={recordMood} />
       </div>
 
       {/* Tabs */}
@@ -1198,7 +1327,7 @@ export default function App() {
               style={{ background: COLORS.sageBg, color: COLORS.sageDark, border: `1px solid ${COLORS.sage}55` }}
               className="flex items-center gap-2 text-xs px-3 py-2 rounded-lg mt-3"
             >
-              <BellRing size={13} /> Ativar notificações com botões Concluir / Fechar
+              <BellRing size={13} /> Ativar notificações com botões Feito / Fazer mais tarde
             </button>
           )}
 
@@ -1247,6 +1376,16 @@ export default function App() {
                     >
                       {p.label} · {cadence}
                     </span>
+                    {!t.done && (
+                      <button
+                        onClick={() => openFocus(t)}
+                        title="Foco nesta tarefa"
+                        style={{ background: COLORS.ink, color: COLORS.card }}
+                        className="flex items-center gap-1 text-xs font-medium px-2.5 py-1.5 rounded-full shrink-0"
+                      >
+                        <Timer size={13} /> Foco
+                      </button>
+                    )}
                     <IconBtn onClick={() => deleteTask(t.id)} title="Remover" danger>
                       <Trash2 size={15} />
                     </IconBtn>
@@ -1579,7 +1718,19 @@ export default function App() {
         </SectionCard>
       )}
 
-      <AlertCenter queue={alertQueue} onDone={completeItem} onClose={dismissAlert} />
+      <AlertCenter
+        queue={alertQueue}
+        onDone={completeItem}
+        onClose={dismissAlert}
+        onMood={recordMood}
+        onFocusTask={(id) => {
+          const t = data.tasks.find((x) => x.id === id);
+          if (id) dismissAlert("task", id);
+          const firstOpen = [...data.tasks].filter((x) => !x.done).sort((a, b) => (a.dueDate || "9999").localeCompare(b.dueDate || "9999"))[0];
+          openFocus(t || firstOpen || null);
+        }}
+      />
+      {focus && <FocusMode task={focus} onFinish={finishFocusTask} onClose={() => setFocus(null)} />}
       <VoiceFab categories={categories} addEntry={addEntry} addCategory={addCategory} addTask={addTask} saveNote={saveNote} />
     </div>
   );
@@ -1803,9 +1954,10 @@ const ALERT_STYLES = {
   med: { accent: COLORS.sage, dark: COLORS.sageDark, later: "Mais tarde", primary: "Tomei", done: true },
   medfood: { accent: COLORS.butter, dark: COLORS.butterDark, later: "Fechar", primary: "Entendi", done: false },
   cold: { accent: "#8FA3B0", dark: "#3F5563", later: "Fechar", primary: "Entendi", done: false },
+  mood: { accent: COLORS.sage, dark: COLORS.sageDark, later: "Depois", primary: "", done: false },
 };
 
-function AlertCenter({ queue, onDone, onClose }) {
+function AlertCenter({ queue, onDone, onClose, onMood, onFocusTask }) {
   if (!queue || queue.length === 0) return null;
   const a = queue[0];
   const st = ALERT_STYLES[a.kind] || ALERT_STYLES.task;
@@ -1821,23 +1973,68 @@ function AlertCenter({ queue, onDone, onClose }) {
           </p>
           {queue.length > 1 && <span className="text-xs" style={{ color: COLORS.inkSoft }}>+{queue.length - 1} aguardando</span>}
         </div>
-        <p className="text-base font-medium mb-3" style={{ color: COLORS.ink }}>{a.body}</p>
-        <div className="flex gap-2">
-          <button
-            onClick={() => onClose(a.kind, a.id)}
-            style={{ border: `1px solid ${COLORS.line}`, color: COLORS.inkSoft, flex: 1 }}
-            className="rounded-xl py-3 text-sm font-medium"
-          >
-            {st.later}
-          </button>
-          <button
-            onClick={() => (st.done ? onDone(a.kind, a.id) : onClose(a.kind, a.id))}
-            style={{ background: COLORS.sage, color: "white", flex: 2 }}
-            className="rounded-xl py-3 text-sm font-semibold flex items-center justify-center gap-1.5"
-          >
-            {st.done && <CheckCircle2 size={16} />} {st.primary}
-          </button>
-        </div>
+        {a.nag && <p className="text-base font-semibold mb-1" style={{ color: a.level >= 3 ? COLORS.danger : COLORS.ink }}>{a.nag}</p>}
+        <p className={`${a.nag ? "text-sm" : "text-base font-medium"} mb-3`} style={{ color: a.nag ? COLORS.inkSoft : COLORS.ink }}>{a.body}</p>
+
+        {a.kind === "mood" ? (
+          <>
+            <div className="flex justify-between gap-1 mb-3">
+              {MOOD_LEVELS.map((m) => (
+                <button
+                  key={m.v}
+                  onClick={() => onMood(m.v)}
+                  aria-label={m.label}
+                  title={m.label}
+                  style={{ border: `1px solid ${COLORS.line}`, color: m.color }}
+                  className="flex-1 flex flex-col items-center gap-1 rounded-xl py-2 hover:bg-black/5"
+                >
+                  <m.Icon size={24} />
+                  <span className="text-[10px]" style={{ color: COLORS.inkSoft }}>{m.label}</span>
+                </button>
+              ))}
+            </div>
+            <div className="flex gap-2">
+              <button onClick={() => onClose(a.kind, a.id)} style={{ border: `1px solid ${COLORS.line}`, color: COLORS.inkSoft, flex: 1 }} className="rounded-xl py-3 text-sm font-medium">
+                Depois
+              </button>
+              {a.busy && (
+                <button
+                  onClick={() => { onClose(a.kind, a.id); onFocusTask(null); }}
+                  style={{ background: COLORS.ink, color: COLORS.card, flex: 2 }}
+                  className="rounded-xl py-3 text-sm font-semibold flex items-center justify-center gap-1.5"
+                >
+                  <Timer size={16} /> Preciso de foco
+                </button>
+              )}
+            </div>
+          </>
+        ) : (
+          <div className="flex gap-2">
+            <button
+              onClick={() => onClose(a.kind, a.id)}
+              style={{ border: `1px solid ${COLORS.line}`, color: COLORS.inkSoft, flex: 1 }}
+              className="rounded-xl py-3 text-sm font-medium"
+            >
+              {st.later}
+            </button>
+            {a.kind === "task" && a.level >= NAG_MESSAGES.length && (
+              <button
+                onClick={() => onFocusTask(a.id)}
+                style={{ background: COLORS.ink, color: COLORS.card, flex: 1 }}
+                className="rounded-xl py-3 text-sm font-semibold flex items-center justify-center gap-1.5"
+              >
+                <Timer size={16} /> Foco
+              </button>
+            )}
+            <button
+              onClick={() => (st.done ? onDone(a.kind, a.id) : onClose(a.kind, a.id))}
+              style={{ background: COLORS.sage, color: "white", flex: 2 }}
+              className="rounded-xl py-3 text-sm font-semibold flex items-center justify-center gap-1.5"
+            >
+              {st.done && <CheckCircle2 size={16} />} {st.primary}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -2707,5 +2904,438 @@ function MedsSection({ meds, today, onAdd, onToggle, onDelete }) {
         );
       })}
     </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* TDAH — tarefas em aberto, foco, captura rápida e humor do dia       */
+/* ------------------------------------------------------------------ */
+const dayDiff = (fromIso, toIso) => Math.round((new Date(toIso + "T00:00:00") - new Date(fromIso + "T00:00:00")) / 86400000);
+
+function dueLabel(t, today) {
+  if (!t.dueDate) return "sem prazo";
+  const d = dayDiff(today, t.dueDate);
+  const at = t.dueTime ? ` às ${t.dueTime}` : "";
+  if (d < 0) return d === -1 ? "atrasada desde ontem" : `atrasada há ${-d} dias`;
+  if (d === 0) return `vence hoje${at}`;
+  if (d === 1) return `vence amanhã${at}`;
+  return `vence em ${d} dias (${fmtDate(t.dueDate)})`;
+}
+
+function OpenTasksBoard({ tasks, today, onToggle, onFocus }) {
+  const open = tasks.filter((t) => !t.done);
+  const prioOrder = { alta: 0, media: 1, baixa: 2 };
+  const byUrgency = (a, b) =>
+    (a.dueDate || "9999").localeCompare(b.dueDate || "9999") ||
+    (a.dueTime || "99:99").localeCompare(b.dueTime || "99:99") ||
+    (prioOrder[a.priority] ?? 1) - (prioOrder[b.priority] ?? 1);
+  const groups = [
+    { key: "late", title: "Atrasadas", color: COLORS.danger, items: open.filter((t) => t.dueDate && t.dueDate < today) },
+    { key: "today", title: "Vencem hoje", color: COLORS.butterDark, items: open.filter((t) => t.dueDate === today) },
+    { key: "soon", title: "Próximos dias", color: COLORS.ink, items: open.filter((t) => t.dueDate && t.dueDate > today && dayDiff(today, t.dueDate) <= 7) },
+    { key: "later", title: "Mais pra frente", color: COLORS.inkSoft, items: open.filter((t) => t.dueDate && dayDiff(today, t.dueDate) > 7) },
+    { key: "none", title: "Sem prazo", color: COLORS.inkSoft, items: open.filter((t) => !t.dueDate) },
+  ].map((g) => ({ ...g, items: [...g.items].sort(byUrgency) })).filter((g) => g.items.length > 0);
+
+  return (
+    <SectionCard>
+      <div className="flex items-center justify-between mb-3 gap-2">
+        <div>
+          <h3 className="zelo-display text-lg">Em aberto</h3>
+          <p className="text-xs" style={{ color: COLORS.inkSoft }}>
+            {open.length === 0 ? "Tudo em dia!" : `${open.length} ${open.length === 1 ? "tarefa" : "tarefas"} para resolver`}
+          </p>
+        </div>
+        <button
+          onClick={() => onFocus(null)}
+          style={{ background: COLORS.ink, color: COLORS.card }}
+          className="flex items-center gap-1.5 text-sm font-medium px-3 py-2 rounded-full shrink-0"
+        >
+          <Timer size={15} /> Foco
+        </button>
+      </div>
+      {open.length === 0 && <EmptyState text="Nenhuma tarefa em aberto. Aproveita!" />}
+      <div className="flex flex-col gap-4">
+        {groups.map((g) => (
+          <div key={g.key}>
+            <p className="text-xs font-semibold uppercase tracking-wide mb-1.5" style={{ color: g.color }}>
+              {g.title} · {g.items.length}
+            </p>
+            <div className="flex flex-col gap-1.5">
+              {g.items.map((t) => {
+                const p = PRIORITIES[t.priority] || PRIORITIES.media;
+                return (
+                  <div
+                    key={t.id}
+                    style={{ background: g.key === "late" ? COLORS.dangerBg : COLORS.cardAlt, border: `1px solid ${g.key === "late" ? COLORS.danger + "55" : COLORS.line}` }}
+                    className="flex items-center gap-2 rounded-lg px-3 py-2"
+                  >
+                    <button onClick={() => onToggle(t.id)} aria-label={`Concluir ${t.text}`} className="shrink-0">
+                      <Circle size={19} style={{ color: COLORS.inkSoft }} />
+                    </button>
+                    <span className="flex-1 min-w-0">
+                      <span className="block text-sm truncate">{t.text}</span>
+                      <span className="flex items-center gap-1.5 text-xs" style={{ color: g.key === "late" ? COLORS.danger : COLORS.inkSoft }}>
+                        <span style={{ width: 7, height: 7, borderRadius: 99, background: p.color, display: "inline-block" }} />
+                        {p.label} · {dueLabel(t, today)}
+                      </span>
+                    </span>
+                    <button
+                      onClick={() => onFocus(t)}
+                      title="Foco nesta tarefa"
+                      style={{ border: `1px solid ${COLORS.line}`, color: COLORS.ink }}
+                      className="flex items-center gap-1 text-xs font-medium px-2.5 py-1.5 rounded-full shrink-0"
+                    >
+                      <Timer size={13} /> Foco
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+    </SectionCard>
+  );
+}
+
+const FOCUS_PRESETS = [10, 25, 45];
+
+function FocusMode({ task, onFinish, onClose }) {
+  const [minutes, setMinutes] = useState(25);
+  const [label, setLabel] = useState(task.text || "");
+  const [endAt, setEndAt] = useState(null);   // quando está rodando
+  const [pausedLeft, setPausedLeft] = useState(null); // segundos restantes quando pausado
+  const [total, setTotal] = useState(25 * 60);
+  const [, setTick] = useState(0);
+  const [finished, setFinished] = useState(false);
+
+  useEffect(() => {
+    if (!endAt) return;
+    const id = setInterval(() => {
+      setTick((x) => x + 1);
+      if (Date.now() >= endAt) {
+        setEndAt(null);
+        setPausedLeft(null);
+        setFinished(true);
+        try { navigator.vibrate && navigator.vibrate([300, 150, 300, 150, 300]); } catch (e) { /* sem vibração */ }
+        showNativeAlert({ title: "Tempo de foco acabou", body: label || "Hora de ver como foi.", tag: "focus", actions: [{ action: "close", title: "Ver" }] });
+      }
+    }, 500);
+    return () => clearInterval(id);
+  }, [endAt, label]);
+
+  const running = !!endAt;
+  const left = running ? Math.max(0, Math.round((endAt - Date.now()) / 1000)) : pausedLeft ?? minutes * 60;
+  const pct = total > 0 ? left / total : 0;
+  const mm = String(Math.floor(left / 60)).padStart(2, "0");
+  const ss = String(left % 60).padStart(2, "0");
+  const started = running || pausedLeft != null;
+
+  const start = (mins) => {
+    const secs = Math.max(1, Math.round((mins ?? minutes) * 60));
+    setTotal(secs);
+    setPausedLeft(null);
+    setFinished(false);
+    setEndAt(Date.now() + secs * 1000);
+  };
+  const pause = () => { setPausedLeft(left); setEndAt(null); };
+  const resume = () => { setEndAt(Date.now() + left * 1000); setPausedLeft(null); };
+
+  const R = 88;
+  const C = 2 * Math.PI * R;
+
+  return (
+    <div style={{ position: "fixed", inset: 0, zIndex: 70, background: COLORS.bg }} className="flex flex-col items-center justify-center p-6 overflow-auto">
+      <button onClick={onClose} aria-label="Fechar foco" className="absolute top-4 right-4 p-2 rounded-full hover:bg-black/5" style={{ color: COLORS.inkSoft }}>
+        <X size={22} />
+      </button>
+      <p className="text-xs uppercase tracking-wide mb-2" style={{ color: COLORS.sageDark }}>Modo foco</p>
+      {task.id ? (
+        <h2 className="zelo-display text-2xl text-center mb-6 max-w-md">{task.text}</h2>
+      ) : (
+        <div className="w-full max-w-sm mb-6">
+          <TextInput placeholder="No que você vai focar?" value={label} onChange={(e) => setLabel(e.target.value)} />
+        </div>
+      )}
+
+      <div style={{ position: "relative", width: 200, height: 200 }} className="mb-6">
+        <svg width="200" height="200" viewBox="0 0 200 200" aria-hidden="true">
+          <circle cx="100" cy="100" r={R} fill="none" stroke={COLORS.line} strokeWidth="10" />
+          <circle
+            cx="100" cy="100" r={R} fill="none" stroke={finished ? COLORS.butter : COLORS.sage} strokeWidth="10" strokeLinecap="round"
+            strokeDasharray={C} strokeDashoffset={C * (1 - pct)} transform="rotate(-90 100 100)"
+            style={{ transition: "stroke-dashoffset 0.5s linear" }}
+          />
+        </svg>
+        <div style={{ position: "absolute", inset: 0 }} className="flex flex-col items-center justify-center">
+          <span className="zelo-display text-5xl font-semibold" style={{ fontVariantNumeric: "tabular-nums" }}>{mm}:{ss}</span>
+          <span className="text-xs" style={{ color: COLORS.inkSoft }}>{finished ? "acabou!" : running ? "focando..." : started ? "pausado" : "pronto?"}</span>
+        </div>
+      </div>
+
+      {finished ? (
+        <div className="w-full max-w-sm flex flex-col gap-2">
+          <p className="text-center text-base font-medium mb-1">Terminou?</p>
+          {task.id && (
+            <button onClick={() => onFinish(task.id)} style={{ background: COLORS.sage, color: "white" }} className="rounded-xl py-3 font-semibold flex items-center justify-center gap-2">
+              <CheckCircle2 size={18} /> Feito! Concluir tarefa
+            </button>
+          )}
+          <button onClick={() => start(10)} style={{ background: COLORS.ink, color: COLORS.card }} className="rounded-xl py-3 font-medium">
+            Mais 10 minutos
+          </button>
+          <button onClick={onClose} style={{ border: `1px solid ${COLORS.line}`, color: COLORS.inkSoft }} className="rounded-xl py-3 text-sm">
+            Parar por agora
+          </button>
+        </div>
+      ) : !started ? (
+        <div className="w-full max-w-sm flex flex-col gap-3">
+          <div className="flex gap-2">
+            {FOCUS_PRESETS.map((m) => (
+              <button
+                key={m}
+                onClick={() => setMinutes(m)}
+                style={{ background: minutes === m ? COLORS.ink : COLORS.card, color: minutes === m ? COLORS.card : COLORS.ink, border: `1px solid ${COLORS.line}` }}
+                className="flex-1 rounded-xl py-2.5 text-sm font-medium"
+              >
+                {m} min
+              </button>
+            ))}
+          </div>
+          <label className="flex items-center justify-center gap-2 text-sm">
+            Ou escolha:
+            <input
+              type="number" min="1" max="240" value={minutes}
+              onChange={(e) => setMinutes(Math.max(1, Math.min(240, Number(e.target.value) || 1)))}
+              style={{ background: COLORS.cardAlt, border: `1px solid ${COLORS.line}`, color: COLORS.ink }}
+              className="w-16 rounded-md px-2 py-1.5 text-center outline-none"
+            />
+            minutos
+          </label>
+          <button onClick={() => start()} style={{ background: COLORS.sage, color: "white" }} className="rounded-xl py-3.5 font-semibold flex items-center justify-center gap-2">
+            <Play size={18} /> Começar
+          </button>
+        </div>
+      ) : (
+        <div className="w-full max-w-sm flex gap-2">
+          {running ? (
+            <button onClick={pause} style={{ background: COLORS.ink, color: COLORS.card }} className="flex-1 rounded-xl py-3 font-medium flex items-center justify-center gap-2">
+              <Pause size={17} /> Pausar
+            </button>
+          ) : (
+            <button onClick={resume} style={{ background: COLORS.sage, color: "white" }} className="flex-1 rounded-xl py-3 font-medium flex items-center justify-center gap-2">
+              <Play size={17} /> Continuar
+            </button>
+          )}
+          {task.id && (
+            <button onClick={() => onFinish(task.id)} style={{ border: `1px solid ${COLORS.line}`, color: COLORS.sageDark }} className="flex-1 rounded-xl py-3 font-medium flex items-center justify-center gap-2">
+              <CheckCircle2 size={17} /> Já terminei
+            </button>
+          )}
+        </div>
+      )}
+      <p className="text-xs mt-6 text-center max-w-xs" style={{ color: COLORS.inkSoft }}>
+        Uma coisa de cada vez. Se lembrar de outra coisa, joga na caixa de entrada depois.
+      </p>
+    </div>
+  );
+}
+
+function getSpeechRecognition() {
+  if (typeof window === "undefined") return null;
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function InboxCard({ items, autoStart, onAutoStarted, onAdd, onToTask, onToNote, onDelete }) {
+  const [text, setText] = useState("");
+  const [listening, setListening] = useState(false);
+  const [interim, setInterim] = useState("");
+  const [error, setError] = useState("");
+  const recRef = useRef(null);
+  const cardRef = useRef(null);
+  const supported = !!getSpeechRecognition();
+
+  const listen = () => {
+    const SR = getSpeechRecognition();
+    if (!SR) { setError("Este navegador não tem reconhecimento de voz. Digite no campo abaixo."); return; }
+    setError("");
+    try {
+      const rec = new SR();
+      rec.lang = "pt-BR";
+      rec.interimResults = true;
+      rec.continuous = false;
+      let finalText = "";
+      rec.onresult = (e) => {
+        let partial = "";
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          if (e.results[i].isFinal) finalText += e.results[i][0].transcript;
+          else partial += e.results[i][0].transcript;
+        }
+        setInterim(partial);
+      };
+      rec.onerror = (e) => {
+        setError(e.error === "not-allowed" ? "Libere o microfone para o Zelo nas configurações do navegador." : "Não consegui ouvir. Toque no microfone e tente de novo.");
+      };
+      rec.onend = () => {
+        setListening(false);
+        setInterim("");
+        if (finalText.trim()) onAdd(finalText);
+      };
+      recRef.current = rec;
+      rec.start();
+      setListening(true);
+    } catch (e) {
+      setListening(false);
+      setError("Toque no microfone para falar.");
+    }
+  };
+  const stop = () => { try { recRef.current && recRef.current.stop(); } catch (e) { /* já parou */ } };
+
+  useEffect(() => {
+    if (!autoStart) return;
+    onAutoStarted();
+    if (cardRef.current) cardRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    listen();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoStart]);
+
+  const submit = () => { onAdd(text); setText(""); };
+
+  return (
+    <div ref={cardRef}>
+      <SectionCard>
+        <div className="flex items-center justify-between mb-3 gap-2">
+          <div>
+            <h3 className="zelo-display text-lg flex items-center gap-2"><Inbox size={18} /> Caixa de entrada</h3>
+            <p className="text-xs" style={{ color: COLORS.inkSoft }}>Lembrou de algo? Fala aqui e organiza depois.</p>
+          </div>
+          <button
+            onClick={listening ? stop : listen}
+            aria-label={listening ? "Parar de ouvir" : "Falar"}
+            style={{ background: listening ? COLORS.danger : COLORS.rose, color: "white", width: 52, height: 52 }}
+            className={`rounded-full flex items-center justify-center shrink-0 ${listening ? "animate-pulse" : ""}`}
+          >
+            <Mic size={22} />
+          </button>
+        </div>
+        {listening && (
+          <p className="text-sm mb-2" style={{ color: COLORS.roseDark }}>
+            Ouvindo... {interim && <span style={{ color: COLORS.ink }}>“{interim}”</span>}
+          </p>
+        )}
+        {error && <p className="text-xs mb-2" style={{ color: COLORS.danger }}>{error}</p>}
+        <div className="flex gap-2">
+          <TextInput
+            placeholder={supported ? "Ou digite aqui..." : "Digite aqui o que lembrou..."}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && submit()}
+          />
+          <button onClick={submit} style={{ background: COLORS.ink, color: COLORS.card }} className="rounded-lg px-3 flex items-center shrink-0" aria-label="Guardar">
+            <Plus size={16} />
+          </button>
+        </div>
+        {items.length > 0 && (
+          <div className="flex flex-col gap-2 mt-4">
+            {items.map((it) => (
+              <div key={it.id} style={{ background: COLORS.cardAlt, border: `1px solid ${COLORS.line}` }} className="rounded-lg px-3 py-2.5">
+                <p className="text-sm mb-2">{it.text}</p>
+                <div className="flex flex-wrap gap-1.5">
+                  <button onClick={() => onToTask(it, "alta")} style={{ background: COLORS.dangerBg, color: COLORS.danger }} className="text-xs px-2.5 py-1 rounded-full">Tarefa urgente</button>
+                  <button onClick={() => onToTask(it, "media")} style={{ background: COLORS.butterBg, color: COLORS.butterDark }} className="text-xs px-2.5 py-1 rounded-full">Tarefa</button>
+                  <button onClick={() => onToNote(it)} style={{ background: COLORS.sageBg, color: COLORS.sageDark }} className="text-xs px-2.5 py-1 rounded-full">Ideia</button>
+                  <button onClick={() => onDelete(it.id)} style={{ color: COLORS.inkSoft }} className="text-xs px-2.5 py-1 rounded-full ml-auto">Apagar</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </SectionCard>
+    </div>
+  );
+}
+
+function MoodCard({ moods, today, onRecord }) {
+  const [picked, setPicked] = useState(null);
+  const [note, setNote] = useState("");
+  const todayMood = moods[today];
+  const now = new Date(today + "T12:00:00");
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  const daysInMonth = new Date(y, m + 1, 0).getDate();
+  const monthName = now.toLocaleDateString("pt-BR", { month: "long" });
+  const chart = Array.from({ length: daysInMonth }, (_, i) => {
+    const iso = `${y}-${String(m + 1).padStart(2, "0")}-${String(i + 1).padStart(2, "0")}`;
+    const md = moods[iso];
+    return { dia: i + 1, valor: md ? md.score : 0, note: md ? md.note : "" };
+  });
+  const answered = chart.filter((d) => d.valor > 0);
+  const avg = answered.length ? answered.reduce((s, d) => s + d.valor, 0) / answered.length : null;
+  const avgLevel = avg ? MOOD_LEVELS[Math.round(avg) - 1] : null;
+
+  const save = () => { if (picked) { onRecord(picked, note); setPicked(null); setNote(""); } };
+
+  return (
+    <SectionCard>
+      <h3 className="zelo-display text-lg mb-1">Como você está?</h3>
+      <p className="text-xs mb-3" style={{ color: COLORS.inkSoft }}>
+        {todayMood
+          ? `Hoje você disse: ${MOOD_LEVELS[todayMood.score - 1].label.toLowerCase()}${todayMood.note ? ` · “${todayMood.note}”` : ""}. Pode mudar se quiser.`
+          : `Todo dia às ${MOOD_HOUR}h eu te pergunto. Pode responder agora também.`}
+      </p>
+      <div className="flex justify-between gap-1">
+        {MOOD_LEVELS.map((lv) => {
+          const active = (picked || (todayMood && todayMood.score)) === lv.v;
+          return (
+            <button
+              key={lv.v}
+              onClick={() => setPicked(lv.v)}
+              aria-label={lv.label}
+              title={lv.label}
+              style={{ border: `${active ? 2 : 1}px solid ${active ? lv.color : COLORS.line}`, color: lv.color, background: active ? COLORS.cardAlt : "transparent" }}
+              className="flex-1 flex flex-col items-center gap-1 rounded-xl py-2"
+            >
+              <lv.Icon size={24} />
+              <span className="text-[10px]" style={{ color: COLORS.inkSoft }}>{lv.label}</span>
+            </button>
+          );
+        })}
+      </div>
+      {picked && (
+        <div className="flex gap-2 mt-3">
+          <TextInput placeholder="Quer contar mais? (opcional)" value={note} onChange={(e) => setNote(e.target.value)} onKeyDown={(e) => e.key === "Enter" && save()} />
+          <button onClick={save} style={{ background: COLORS.sage, color: "white" }} className="rounded-lg px-3 text-sm font-medium shrink-0">Salvar</button>
+        </div>
+      )}
+
+      <div style={{ borderTop: `1px solid ${COLORS.line}` }} className="mt-4 pt-4">
+        <div className="flex items-baseline justify-between mb-2">
+          <p className="text-xs uppercase tracking-wide" style={{ color: COLORS.inkSoft }}>Seu {monthName}</p>
+          {avgLevel && <p className="text-xs" style={{ color: COLORS.inkSoft }}>média: <span style={{ color: avgLevel.color, fontWeight: 600 }}>{avgLevel.label.toLowerCase()}</span> · {answered.length} {answered.length === 1 ? "dia" : "dias"}</p>}
+        </div>
+        {answered.length === 0 ? (
+          <EmptyState text="O gráfico aparece quando você começar a responder." />
+        ) : (
+          <div style={{ width: "100%", height: 160 }}>
+            <ResponsiveContainer>
+              <BarChart data={chart} margin={{ top: 4, right: 4, left: -28, bottom: 0 }}>
+                <CartesianGrid vertical={false} stroke={COLORS.line} />
+                <XAxis dataKey="dia" tick={{ fontSize: 10, fill: COLORS.inkSoft }} interval={4} tickLine={false} axisLine={false} />
+                <YAxis domain={[0, 5]} ticks={[1, 3, 5]} tick={{ fontSize: 10, fill: COLORS.inkSoft }} tickLine={false} axisLine={false} />
+                <Tooltip
+                  cursor={{ fill: "rgba(58,50,38,0.05)" }}
+                  formatter={(v, _n, item) => [v ? `${MOOD_LEVELS[v - 1].label}${item.payload.note ? ` · ${item.payload.note}` : ""}` : "sem resposta", ""]}
+                  labelFormatter={(d) => `Dia ${d}`}
+                />
+                <Bar dataKey="valor" radius={[3, 3, 0, 0]}>
+                  {chart.map((d) => <Cell key={d.dia} fill={d.valor ? MOOD_LEVELS[d.valor - 1].color : "transparent"} />)}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        )}
+      </div>
+    </SectionCard>
   );
 }

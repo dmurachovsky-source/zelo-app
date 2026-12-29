@@ -4,6 +4,11 @@
 - Rotina, Tarefas, Orçamento, Metas, Saúde, Ideias, Pensamentos (com desenho) — tudo funciona 100% de graça, sem chave nenhuma.
 - Saúde: clima da sua cidade com aviso de frio (previsão gratuita da Open-Meteo, sem chave), remédios com horários,
   aviso de "coma algo antes" e botão "Tomei", e lista de alergias.
+- Feito pra quem tem TDAH: bloco "Em aberto" no Início (atrasadas, vencem hoje, próximos dias, sem prazo),
+  botão **Foco** com timer editável para uma tarefa só, **caixa de entrada por voz** (fala e organiza depois —
+  o atalho `?capturar=1` abre direto no microfone, pensando no futuro widget) e pergunta diária às 14h
+  "Como você está?", com gráfico do mês.
+- Avisos de tarefa com "bronca de mãe": ficam mais firmes a cada vez que são ignorados; o último nível oferece o Foco.
 - Avisos com botões: tarefas e rotinas mostram "Feito" e "Fazer mais tarde". "Fazer mais tarde" só fecha o aviso;
   ele volta no próximo horário do ciclo (prioridade alta: de hora em hora; média: a cada 4h; baixa: 1x por dia).
 - Instalável como app de verdade no Android/iOS (PWA), sem loja de aplicativo.
