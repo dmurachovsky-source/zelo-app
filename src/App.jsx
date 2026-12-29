@@ -4,7 +4,7 @@ import {
   Target, ListChecks, Bell, TrendingUp, TrendingDown, X, PiggyBank,
   Flame, Sparkles, Heart, Loader2, Clock, BellRing,
   Mic, NotebookPen, History, CalendarClock, Send, Lightbulb, PenTool, RefreshCw,
-  Timer, Inbox, Play, Pause, Angry, Frown, Meh, Smile, Laugh
+  Timer, Inbox, Play, Pause, Angry, Frown, Meh, Smile, Laugh, UserRound, AlertTriangle
 } from "lucide-react";
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend, CartesianGrid
@@ -1028,6 +1028,7 @@ export default function App() {
     { id: "saude", label: "Saúde", icon: Heart },
     { id: "notas", label: "Ideias", icon: NotebookPen },
     { id: "pensamentos", label: "Pensamentos", icon: History },
+    { id: "perfil", label: "Perfil", icon: UserRound },
   ];
 
   return (
@@ -1056,15 +1057,28 @@ export default function App() {
             {new Date().toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "long" })}
           </p>
         </div>
-        <div className="w-full sm:w-56">
-          <label className="text-xs uppercase tracking-wide" style={{ color: COLORS.inkSoft }}>Como te chamo?</label>
-          <TextInput
-            placeholder="Seu nome"
-            defaultValue={data.userName}
-            onBlur={(e) => update((d) => { d.userName = e.target.value; return d; })}
-          />
-        </div>
       </div>
+
+      {/* Alerta só quando falta alguma conexão — o resto fica na aba Perfil */}
+      {(!gConnected || notifPermission !== "granted") && (
+        <button
+          onClick={() => setTab("perfil")}
+          style={{ background: COLORS.butterBg, border: `1px solid ${COLORS.butter}88` }}
+          className="w-full mb-6 rounded-xl px-4 py-3 flex items-center gap-3 text-left"
+        >
+          <AlertTriangle size={18} style={{ color: COLORS.butterDark, flexShrink: 0 }} />
+          <span className="flex-1 text-sm" style={{ color: COLORS.ink }}>
+            {!gConnected && notifPermission !== "granted"
+              ? "Conecte sua conta Google e ative as notificações para o Zelo te lembrar de tudo."
+              : !gConnected
+              ? "Sua conta Google não está conectada: as rotinas não vão para a Agenda."
+              : notifPermission === "denied"
+              ? "As notificações estão bloqueadas: os avisos não vão aparecer na barra do celular."
+              : "Ative as notificações para receber os avisos na barra do celular."}
+          </span>
+          <span className="text-xs font-medium underline shrink-0" style={{ color: COLORS.butterDark }}>Resolver</span>
+        </button>
+      )}
 
       {/* Reminders banner */}
       {reminderCount > 0 && (
@@ -1182,10 +1196,6 @@ export default function App() {
         />
       </div>
 
-      {/* Status de conexões */}
-      <div className="mb-6">
-        <ConnectionStatus gConnected={gConnected} notifPermission={notifPermission} onRequestNotifications={requestNotifications} />
-      </div>
 
       {/* Calendário da semana — página inicial */}
       <div className="mb-6">
@@ -1666,6 +1676,28 @@ export default function App() {
             })}
           </div>
         </SectionCard>
+      )}
+
+      {/* ---------- PERFIL ---------- */}
+      {tab === "perfil" && (
+        <div className="flex flex-col gap-6">
+          <SectionCard>
+            <h3 className="zelo-display text-xl mb-1">Perfil</h3>
+            <p className="text-sm mb-4" style={{ color: COLORS.inkSoft }}>Como o Zelo te conhece e com o que ele está conectado.</p>
+            <label className="text-xs uppercase tracking-wide" style={{ color: COLORS.inkSoft }}>Como te chamo?</label>
+            <div className="mt-1 max-w-sm">
+              <TextInput
+                placeholder="Seu nome"
+                defaultValue={data.userName}
+                onBlur={(e) => update((d) => { d.userName = e.target.value; return d; })}
+              />
+            </div>
+            <p className="text-xs mt-4" style={{ color: COLORS.inkSoft }}>
+              Seus dados ficam guardados só neste aparelho. A chave da IA (opcional) é configurada no ⚙️, no canto inferior esquerdo.
+            </p>
+          </SectionCard>
+          <ConnectionStatus gConnected={gConnected} notifPermission={notifPermission} onRequestNotifications={requestNotifications} />
+        </div>
       )}
 
       {/* ---------- SAÚDE ---------- */}
