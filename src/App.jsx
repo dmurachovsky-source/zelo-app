@@ -883,6 +883,13 @@ export default function App() {
       g.current = Math.max(0, Math.min(g.target, g.current + delta));
       return d;
     });
+  const setMonthGoal = (id) =>
+    update((d) => {
+      const month = todayISO().slice(0, 7);
+      const same = d.monthGoal && d.monthGoal.month === month && d.monthGoal.goalId === id;
+      d.monthGoal = same ? null : { month, goalId: id };
+      return d;
+    });
   const deleteGoal = (id) =>
     update((d) => {
       d.goals = d.goals.filter((x) => x.id !== id);
@@ -1152,9 +1159,14 @@ export default function App() {
         </div>
       )}
 
-      {/* Tarefas em aberto, por urgência — página inicial */}
+      {/* Semana: tarefas em aberto até 7 dias — página inicial */}
       <div className="mb-6">
-        <OpenTasksBoard tasks={data.tasks} today={today} onToggle={toggleTask} onFocus={openFocus} />
+        <OpenTasksBoard tasks={data.tasks} today={today} onToggle={toggleTask} onFocus={openFocus} onSeeAll={() => setTab("tarefas")} />
+      </div>
+
+      {/* Mês: a meta do mês */}
+      <div className="mb-6">
+        <MonthGoalCard goals={data.goals} monthGoal={data.monthGoal} today={today} onBump={bumpGoal} onChoose={() => setTab("metas")} />
       </div>
 
       {/* Caixa de entrada: captura rápida por voz ou texto */}
@@ -1181,11 +1193,6 @@ export default function App() {
           <h3 className="zelo-display text-lg mb-3">Sua semana</h3>
           <CalendarView items={buildCalendarItems(data)} defaultMode="week" />
         </SectionCard>
-      </div>
-
-      {/* Como você se sentiu — check-in e gráfico do mês */}
-      <div className="mb-6">
-        <MoodCard moods={data.moods || {}} today={today} onRecord={recordMood} />
       </div>
 
       {/* Tabs */}
@@ -1603,9 +1610,28 @@ export default function App() {
                       {complete && <Sparkles size={14} style={{ color: COLORS.butterDark }} />}
                       {g.text}
                     </p>
-                    <IconBtn onClick={() => deleteGoal(g.id)} title="Remover" danger>
-                      <Trash2 size={14} />
-                    </IconBtn>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {(() => {
+                        const isMonth = data.monthGoal && data.monthGoal.month === today.slice(0, 7) && data.monthGoal.goalId === g.id;
+                        return (
+                          <button
+                            onClick={() => setMonthGoal(g.id)}
+                            title={isMonth ? "Tirar de meta do mês" : "Escolher como meta do mês"}
+                            style={{
+                              background: isMonth ? COLORS.ink : "transparent",
+                              color: isMonth ? COLORS.card : COLORS.inkSoft,
+                              border: `1px solid ${isMonth ? COLORS.ink : COLORS.line}`,
+                            }}
+                            className="flex items-center gap-1 text-[11px] font-medium px-2 py-1 rounded-full"
+                          >
+                            <Target size={12} /> {isMonth ? "Meta do mês" : "Meta do mês?"}
+                          </button>
+                        );
+                      })()}
+                      <IconBtn onClick={() => deleteGoal(g.id)} title="Remover" danger>
+                        <Trash2 size={14} />
+                      </IconBtn>
+                    </div>
                   </div>
                   {g.deadline && (
                     <p className="text-xs mt-0.5" style={{ color: COLORS.inkSoft }}>até {fmtDate(g.deadline)}</p>
@@ -1650,6 +1676,11 @@ export default function App() {
             Clima, remédios e alergias. O Zelo te avisa na hora certa.
           </p>
 
+          <div className="mb-5">
+            <MoodCard moods={data.moods || {}} today={today} onRecord={recordMood} embedded />
+          </div>
+
+          <div style={{ borderTop: `1px solid ${COLORS.line}` }} className="pt-5" />
           <WeatherSection
             weather={data.weather || DEFAULT_WEATHER}
             nowTick={nowTick}
@@ -2922,7 +2953,7 @@ function dueLabel(t, today) {
   return `vence em ${d} dias (${fmtDate(t.dueDate)})`;
 }
 
-function OpenTasksBoard({ tasks, today, onToggle, onFocus }) {
+function OpenTasksBoard({ tasks, today, onToggle, onFocus, onSeeAll }) {
   const open = tasks.filter((t) => !t.done);
   const prioOrder = { alta: 0, media: 1, baixa: 2 };
   const byUrgency = (a, b) =>
@@ -2933,17 +2964,18 @@ function OpenTasksBoard({ tasks, today, onToggle, onFocus }) {
     { key: "late", title: "Atrasadas", color: COLORS.danger, items: open.filter((t) => t.dueDate && t.dueDate < today) },
     { key: "today", title: "Vencem hoje", color: COLORS.butterDark, items: open.filter((t) => t.dueDate === today) },
     { key: "soon", title: "Próximos dias", color: COLORS.ink, items: open.filter((t) => t.dueDate && t.dueDate > today && dayDiff(today, t.dueDate) <= 7) },
-    { key: "later", title: "Mais pra frente", color: COLORS.inkSoft, items: open.filter((t) => t.dueDate && dayDiff(today, t.dueDate) > 7) },
-    { key: "none", title: "Sem prazo", color: COLORS.inkSoft, items: open.filter((t) => !t.dueDate) },
   ].map((g) => ({ ...g, items: [...g.items].sort(byUrgency) })).filter((g) => g.items.length > 0);
+  const weekCount = groups.reduce((n, g) => n + g.items.length, 0);
+  const laterCount = open.length - weekCount; // mais de 7 dias ou sem prazo
 
   return (
     <SectionCard>
       <div className="flex items-center justify-between mb-3 gap-2">
         <div>
+          <p className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: COLORS.sageDark }}>Esta semana</p>
           <h3 className="zelo-display text-lg">Em aberto</h3>
           <p className="text-xs" style={{ color: COLORS.inkSoft }}>
-            {open.length === 0 ? "Tudo em dia!" : `${open.length} ${open.length === 1 ? "tarefa" : "tarefas"} para resolver`}
+            {weekCount === 0 ? "Nada pendente para os próximos 7 dias." : `${weekCount} ${weekCount === 1 ? "tarefa" : "tarefas"} até ${fmtDate(toISO(addDays(new Date(today + "T12:00:00"), 7)))}`}
           </p>
         </div>
         <button
@@ -2954,7 +2986,7 @@ function OpenTasksBoard({ tasks, today, onToggle, onFocus }) {
           <Timer size={15} /> Foco
         </button>
       </div>
-      {open.length === 0 && <EmptyState text="Nenhuma tarefa em aberto. Aproveita!" />}
+      {weekCount === 0 && <EmptyState text="Semana tranquila por enquanto. Aproveita!" />}
       <div className="flex flex-col gap-4">
         {groups.map((g) => (
           <div key={g.key}>
@@ -2995,6 +3027,11 @@ function OpenTasksBoard({ tasks, today, onToggle, onFocus }) {
           </div>
         ))}
       </div>
+      {laterCount > 0 && (
+        <button onClick={onSeeAll} className="text-xs mt-3 underline" style={{ color: COLORS.inkSoft }}>
+          + {laterCount} {laterCount === 1 ? "tarefa" : "tarefas"} mais pra frente ou sem prazo · ver todas
+        </button>
+      )}
     </SectionCard>
   );
 }
@@ -3256,7 +3293,7 @@ function InboxCard({ items, autoStart, onAutoStarted, onAdd, onToTask, onToNote,
   );
 }
 
-function MoodCard({ moods, today, onRecord }) {
+function MoodCard({ moods, today, onRecord, embedded }) {
   const [picked, setPicked] = useState(null);
   const [note, setNote] = useState("");
   const todayMood = moods[today];
@@ -3275,10 +3312,11 @@ function MoodCard({ moods, today, onRecord }) {
   const avgLevel = avg ? MOOD_LEVELS[Math.round(avg) - 1] : null;
 
   const save = () => { if (picked) { onRecord(picked, note); setPicked(null); setNote(""); } };
+  const Wrap = embedded ? "div" : SectionCard;
 
   return (
-    <SectionCard>
-      <h3 className="zelo-display text-lg mb-1">Como você está?</h3>
+    <Wrap>
+      <p className="text-xs uppercase tracking-wide mb-1" style={{ color: COLORS.inkSoft }}>Como você está?</p>
       <p className="text-xs mb-3" style={{ color: COLORS.inkSoft }}>
         {todayMood
           ? `Hoje você disse: ${MOOD_LEVELS[todayMood.score - 1].label.toLowerCase()}${todayMood.note ? ` · “${todayMood.note}”` : ""}. Pode mudar se quiser.`
@@ -3336,6 +3374,74 @@ function MoodCard({ moods, today, onRecord }) {
           </div>
         )}
       </div>
+    </Wrap>
+  );
+}
+
+function MonthGoalCard({ goals, monthGoal, today, onBump, onChoose }) {
+  const month = today.slice(0, 7);
+  const pinned = monthGoal && monthGoal.month === month ? goals.find((g) => g.id === monthGoal.goalId) : null;
+  // sem meta escolhida: usa a meta com prazo neste mês que ainda não foi concluída
+  const fallback = [...goals]
+    .filter((g) => g.deadline && g.deadline.slice(0, 7) === month && g.current < g.target)
+    .sort((a, b) => a.deadline.localeCompare(b.deadline))[0];
+  const g = pinned || fallback;
+
+  const d = new Date(today + "T12:00:00");
+  const lastDay = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  const daysLeft = lastDay - d.getDate() + 1; // contando hoje
+  const monthName = d.toLocaleDateString("pt-BR", { month: "long" });
+
+  return (
+    <SectionCard>
+      <div className="flex items-start justify-between gap-2 mb-2">
+        <div>
+          <p className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: COLORS.butterDark }}>Este mês</p>
+          <h3 className="zelo-display text-lg">Meta de {monthName}</h3>
+        </div>
+        <button onClick={onChoose} className="text-xs underline shrink-0 mt-1" style={{ color: COLORS.inkSoft }}>
+          {g ? "trocar" : "escolher"}
+        </button>
+      </div>
+      {!g ? (
+        <div className="flex flex-col items-start gap-2 py-2">
+          <p className="text-sm" style={{ color: COLORS.inkSoft }}>Você ainda não escolheu a meta do mês. Uma meta só, pra guiar o que fazer em cada dia.</p>
+          <button onClick={onChoose} style={{ background: COLORS.ink, color: COLORS.card }} className="text-sm font-medium px-3 py-2 rounded-full flex items-center gap-1.5">
+            <Target size={14} /> Escolher na aba Metas
+          </button>
+        </div>
+      ) : (() => {
+        const pct = Math.min(100, Math.round((g.current / g.target) * 100));
+        const remaining = Math.max(0, g.target - g.current);
+        const perDay = remaining / daysLeft;
+        const unit = g.unit ? ` ${g.unit.trim()}` : "";
+        const fmt = (n) => (Number.isInteger(n) ? String(n) : n.toFixed(1).replace(".", ","));
+        return (
+          <>
+            <p className="text-base font-medium flex items-center gap-1.5">
+              {pct >= 100 && <Sparkles size={15} style={{ color: COLORS.butterDark }} />}
+              {g.text}
+            </p>
+            <div style={{ background: COLORS.line }} className="h-3 rounded-full overflow-hidden mt-2">
+              <div style={{ width: `${pct}%`, background: pct >= 100 ? COLORS.butter : COLORS.sage, height: "100%" }} className="rounded-full" />
+            </div>
+            <div className="flex items-center justify-between mt-2 gap-2">
+              <span className="text-sm" style={{ color: COLORS.inkSoft }}>
+                {g.current}{unit} de {g.target}{unit} ({pct}%)
+              </span>
+              <span className="flex gap-1.5">
+                <button onClick={() => onBump(g.id, -1)} aria-label="Diminuir" style={{ border: `1px solid ${COLORS.line}` }} className="w-8 h-8 rounded-md">−</button>
+                <button onClick={() => onBump(g.id, 1)} aria-label="Aumentar" style={{ border: `1px solid ${COLORS.line}` }} className="w-8 h-8 rounded-md">+</button>
+              </span>
+            </div>
+            <p className="text-xs mt-2" style={{ color: pct >= 100 ? COLORS.butterDark : COLORS.ink }}>
+              {pct >= 100
+                ? "Meta batida! Que orgulho."
+                : `Faltam ${fmt(remaining)}${unit} e ${daysLeft} ${daysLeft === 1 ? "dia" : "dias"} no mês: cerca de ${fmt(Math.ceil(perDay * 10) / 10)}${unit} por dia.`}
+            </p>
+          </>
+        );
+      })()}
     </SectionCard>
   );
 }
